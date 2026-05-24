@@ -1,0 +1,34 @@
+chatgpt:
+  project_url: "https://chatgpt.com/g/g-p-6a133e01effc8191944a60903b7d8ac6-resume-gen/project"
+  project_name: "Resume_GEN"
+
+browser:
+  headed: true
+  channel: "chrome"
+  slow_mo_ms: 40
+  profile_dir: ".browser_profile"
+  timeout_ms: 300000
+  max_retries: 2
+  retry_delay_seconds: 8
+  screenshot_on_error: true
+  capture_method: "copy_button"
+  locale: "en-US"
+  timezone: "America/Chicago"
+
+inputs:
+  base_resume: "inputs/base_resume.txt"
+  jd: "inputs/jd.txt"
+  output_format: "inputs/output_format.txt"
+
+storage:
+  db_path: "data/chatgen.db"
+
+prompt:
+  separator: "\n\n---\n\n"
+  sections:
+    - label: "JOB DESCRIPTION"
+      file: "inputs/jd.txt"
+    - label: "BASE RESUME"
+      file: "inputs/base_resume.txt"
+    - label: "OUTPUT FORMAT"
+      file: "inputs/output_format.txt"

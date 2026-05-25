@@ -1,0 +1,24 @@
+{
+  "run_id": "demo-run-001",
+  "consultant_id": "consultant-gopala-001",
+  "consultant_name": "Gopala Krishna Ch",
+  "job_id": "fiserv-senior-devops-2026",
+  "job_title": "Senior DevOps Engineer",
+  "job_company": "Fiserv",
+  "job_location": "Milwaukee, Wisconsin",
+  "market_role": "Senior DevOps Engineer",
+  "priority": 100,
+  "max_attempts": 1,
+  "callback_url": "http://127.0.0.1:9000/resume-callback",
+  "prompt_version": "resume_prompt_v2",
+  "project_name": "Resume_GEN",
+  "generation_mode": "chatgpt_project_ui",
+  "base_resume": "Gopala Krishna Ch\n214-837-8170 | chennugopal21@gmail.com | linkedin.com/gchennu\nHouston, Texas\n\nPROFESSIONAL SUMMARY\nDevOps Engineer with experience supporting cloud infrastructure, automation, CI/CD, and release operations.\n\nTECHNICAL SKILLS\nCloud: AWS, Azure, GCP\nDevOps: Docker, Kubernetes, Terraform, Helm, GitLab CI/CD\nScripting: Python, Shell, PowerShell\nObservability: Datadog, Prometheus\n\nPROFESSIONAL EXPERIENCE\nDevOps Engineer | United Health Group | Jul 2025 - Present\n- Supported cloud infrastructure operations and deployment workflows.\n- Automated release support processes and collaborated with delivery teams.\n\nDevOps Engineer | Walmart, Inc. | Oct 2024 - May 2025\n- Supported containerized application releases and deployment troubleshooting.\n- Worked with Linux, Docker, CI/CD workflows, and operational support.\n\nDevOps Engineer | McDonald's Corporation | Sep 2019 - Jul 2023\n- Supported infrastructure operations, automation, monitoring, and release coordination.\n- Helped maintain reliable application environments for business teams.\n\nEDUCATION\nMaster's Degree in Information Technology | Wilmington University | Sep 2023 - May 2025",
+  "job_description": "Senior DevOps Engineer. Provision and administer cloud resources including AWS, Azure, and GCP in highly available environments. Balance service reliability and delivery speed while building software delivery pipelines. Implement cloud-based reliability, resiliency, and observability best practices. Automate deployment and scale of cloud infrastructure as a service solutions. Work with Kubernetes, Helm charts, ArgoCD, Argo Workflows, Docker, HashiCorp Vault, Terraform, Rundeck, GitLab pipelines, Python, Linux Shell, PowerShell, PostgreSQL, Datadog, OpenTelemetry, and Prometheus. Collaborate with development and release management partners to ensure smooth code releases.",
+  "output_format": "Return ONLY the final resume. Use simple terminal-friendly text. Do not include explanation. Use this structure:\n\nFULL NAME\nPhone | Email | LinkedIn\nLocation\n\nPROFESSIONAL SUMMARY\n------------------------------------------------------------\nOne paragraph summary aligned to the job.\n\nTECHNICAL SKILLS\n------------------------------------------------------------\nCategory: Skill, Skill, Skill\n\nPROFESSIONAL EXPERIENCE\n------------------------------------------------------------\nJob Title | Company | Start Date - End Date\n- Bullet\n- Bullet\n- Bullet\n\nEDUCATION\n------------------------------------------------------------\nDegree | University | Dates",
+  "metadata": {
+    "request_source": "consulting_app",
+    "source_system": "demo",
+    "external_request_id": "external-demo-001"
+  }
+}

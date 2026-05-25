@@ -21,11 +21,14 @@ from src.auth_flow import wait_for_manual_login
 from src.browser import get_or_create_page, launch_context, wait_for_page_ready
 from src.chatgpt_runner import ChatGPTConfig, ChatGPTRunner
 from src.contracts.input_contract import ResumeGenerationInput
+from src.contracts.output_contract import ResumeGenerationOutput, ValidationSummary
+from src.core.output_pipeline import validate_generated_resume
 from src.core.run_manager import RunManager, RunPackage, first_failure_type
 from src.core.hash_utils import build_input_hashes
 from src.core.status_manager import FailureType, RunStatus
 from src.core.worker_lock import WorkerLock, WorkerLockError
 from src.db import RunRecord, RunStore
+from src.integrations.consulting_app import callback_url_from_payload, post_result_callback
 from src.logging_setup import get_logger, log_step, setup_logging
 from src.prompt_builder import build_prompt, build_prompt_from_package, load_config, validate_inputs
 from src.validators.ats_validator import validate_ats_alignment
@@ -37,6 +40,11 @@ from src.validators.locked_facts_validator import (
     validate_locked_facts,
 )
 from src.validators.output_validator import OutputValidationConfig, validate_resume_output
+from src.validators.prompt_injection_validator import validate_prompt_injection
+from src.validators.quality_validator import (
+    QualityValidationConfig,
+    validate_resume_quality,
+)
 from src.validators.tool_truth_validator import validate_tool_truth
 
 _ACTIVE_RUNNER: ChatGPTRunner | None = None
@@ -50,6 +58,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--show", help="Show one run by DB id or run_id")
     parser.add_argument("--export", help="Export final resume for DB id or run_id")
     parser.add_argument("--retry", help="Retry a previous run by DB id or run_id")
+    parser.add_argument("--validate-output", help="Re-run output validators for DB id or run_id")
+    parser.add_argument("--enqueue", help="Add structured input.json to local queue")
+    parser.add_argument("--queue-list", action="store_true", help="List local queue items")
+    parser.add_argument("--queue-run-next", action="store_true", help="Run next queued item")
+    parser.add_argument("--priority", type=int, default=100, help="Queue priority, lower runs first")
     parser.add_argument("--doctor", action="store_true", help="Check local worker dependencies and folders")
     parser.add_argument("--force-unlock", action="store_true", help="Remove local worker lock file and exit")
     parser.add_argument("--login", action="store_true", help="Open browser for one-time login only")
@@ -99,17 +112,40 @@ def _locked_facts_config(config: dict[str, Any]) -> LockedFactsConfig:
     )
 
 
-def _apply_preflight_validators(input_package: ResumeGenerationInput, validation) -> dict[str, Any]:
+def _quality_config(config: dict[str, Any]) -> QualityValidationConfig:
+    validation = config.get("validation", {})
+    return QualityValidationConfig(
+        max_same_bullet_start=validation.get("max_same_bullet_start", 3),
+        max_generic_bullets=validation.get("max_generic_bullets", 2),
+        max_weak_starts=validation.get("max_weak_starts", 2),
+        max_buzzword_hits=validation.get("max_buzzword_hits", 0),
+        max_inflated_claims=validation.get("max_inflated_claims", 0),
+    )
+
+
+def _apply_preflight_validators(
+    input_package: ResumeGenerationInput,
+    validation,
+    config: dict[str, Any],
+) -> dict[str, Any]:
     base_result = validate_base_resume(input_package.base_resume)
     jd_result = validate_job_description(input_package.job_description)
+    injection_result = validate_prompt_injection(
+        input_package.job_description,
+        fail_on_high=config.get("validation", {}).get("fail_on_high_prompt_injection", True),
+    )
     validation.issues.extend(base_result.issues)
     validation.warnings.extend(base_result.warnings)
     validation.issues.extend(jd_result.issues)
     validation.warnings.extend(jd_result.warnings)
+    validation.issues.extend(injection_result.issues)
+    validation.warnings.extend(injection_result.warnings)
     validation.passed = not validation.issues
+    input_package.metadata["prompt_injection_risk"] = injection_result.risk.value
     return {
         "base_resume_validator": base_result.to_dict(),
         "jd_validator": jd_result.to_dict(),
+        "prompt_injection_validator": injection_result.to_dict(),
     }
 
 
@@ -180,6 +216,42 @@ def _register_artifacts(store: RunStore, run_package: RunPackage) -> None:
         store.add_artifact(run_package.input.run_id, artifact_type, path)
 
 
+def _post_worker_result(
+    *,
+    config: dict[str, Any],
+    store: RunStore | None = None,
+    input_package: ResumeGenerationInput,
+    output: ResumeGenerationOutput,
+    metrics: dict[str, Any],
+    result_path: Path | None = None,
+) -> None:
+    integration_cfg = config.get("integrations", {}).get("consulting_app", {})
+    callback_url = callback_url_from_payload(input_package.metadata, config)
+    callback_result = post_result_callback(
+        callback_url=callback_url,
+        output=output,
+        timeout_seconds=integration_cfg.get("callback_timeout_seconds", 15),
+    )
+    if callback_result.attempted:
+        metrics["consulting_app_callback"] = callback_result.to_dict()
+        output.metrics = metrics
+        if result_path is not None:
+            result_path.write_text(output.to_json(), encoding="utf-8")
+        if store is not None and callback_url and not callback_result.delivered:
+            delivery_id = store.enqueue_callback(
+                run_uid=input_package.run_id,
+                callback_url=callback_url,
+                payload_json=output.to_json(),
+                result_json_path=str(result_path) if result_path is not None else None,
+                max_attempts=int(integration_cfg.get("callback_max_attempts", 5)),
+                error_message=callback_result.error,
+            )
+            metrics["consulting_app_callback"]["retry_delivery_id"] = delivery_id
+            output.metrics = metrics
+            if result_path is not None:
+                result_path.write_text(output.to_json(), encoding="utf-8")
+
+
 def _print_run_summary(result: RunRecord, store_path: Path) -> None:
     print("\n" + "-" * 60)
     print("RUN COMPLETE" if result.status == RunStatus.VALIDATION_PASSED.value else "RUN FINISHED")
@@ -235,6 +307,113 @@ def _export_run(store: RunStore, run_ref: str, root: Path) -> int:
     return 0
 
 
+def _revalidate_output(store: RunStore, run_ref: str, config: dict[str, Any]) -> int:
+    run = _find_run(store, run_ref)
+    if run is None:
+        print(f"Run not found: {run_ref}")
+        return 1
+
+    metrics = json.loads(run.get("metrics_json") or "{}")
+    artifacts = metrics.get("artifacts", {})
+    input_json = artifacts.get("input_json")
+    raw_output_path = artifacts.get("raw_output_txt")
+    final_output_path = artifacts.get("final_output_txt")
+
+    if input_json and Path(input_json).exists():
+        input_package = ResumeGenerationInput.from_json_file(input_json)
+    else:
+        input_package = ResumeGenerationInput.from_dict(
+            {
+                "run_id": run.get("run_uid") or str(run["id"]),
+                "consultant_id": run.get("consultant_id") or "unknown",
+                "job_id": run.get("job_id") or "unknown",
+                "market_role": run.get("market_role") or "unknown",
+                "base_resume": run.get("base_resume_text") or "",
+                "job_description": run.get("jd_text") or "",
+                "output_format": run.get("output_format_text") or "",
+                "prompt_version": run.get("prompt_version") or "resume_prompt_v2",
+            }
+        )
+
+    raw_output = ""
+    if raw_output_path and Path(raw_output_path).exists():
+        raw_output = Path(raw_output_path).read_text(encoding="utf-8")
+    elif final_output_path and Path(final_output_path).exists():
+        raw_output = Path(final_output_path).read_text(encoding="utf-8")
+    else:
+        raw_output = run.get("output_text") or ""
+
+    if not raw_output.strip():
+        print(f"No output available to validate for run: {run_ref}")
+        return 1
+
+    pipeline_result = validate_generated_resume(
+        input_package=input_package,
+        raw_output=raw_output,
+        config=config,
+    )
+
+    if artifacts.get("validation_report_json"):
+        validation_path = Path(artifacts["validation_report_json"])
+        validation_path.parent.mkdir(parents=True, exist_ok=True)
+        validation_path.write_text(
+            json.dumps(
+                {
+                    "run_id": input_package.run_id,
+                    "status": pipeline_result.status,
+                    "failure_type": pipeline_result.failure_type,
+                    "error": pipeline_result.error_message,
+                    "output_validation": pipeline_result.report,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    if final_output_path:
+        Path(final_output_path).write_text(pipeline_result.final_output, encoding="utf-8")
+    if artifacts.get("result_json"):
+        result_path = Path(artifacts["result_json"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(
+            ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=pipeline_result.status,
+                resume_text=pipeline_result.final_output,
+                raw_output=raw_output,
+                validation=pipeline_result.summary,
+                metrics=metrics,
+                artifacts=artifacts,
+                error=pipeline_result.error_message,
+            ).to_json(),
+            encoding="utf-8",
+        )
+
+    store.update_run(
+        int(run["id"]),
+        status=pipeline_result.status,
+        failure_type=pipeline_result.failure_type,
+        error_message=pipeline_result.error_message,
+        output_text=pipeline_result.final_output,
+        output_word_count=len(pipeline_result.final_output.split()),
+        output_char_count=len(pipeline_result.final_output),
+        metrics={**metrics, "validation_report": pipeline_result.report},
+    )
+    print(
+        json.dumps(
+            {
+                "run_id": run.get("run_uid"),
+                "status": pipeline_result.status,
+                "failure_type": pipeline_result.failure_type,
+            },
+            indent=2,
+        )
+    )
+    return 0 if pipeline_result.status in {RunStatus.VALIDATION_PASSED.value, RunStatus.NEEDS_REVIEW.value} else 1
+
+
 def _doctor(config: dict[str, Any], root: Path, store: RunStore) -> int:
     checks: list[tuple[str, bool, str]] = []
     checks.append(("Python version", sys.version_info >= (3, 11), platform.python_version()))
@@ -272,6 +451,17 @@ def _force_unlock(config: dict[str, Any], root: Path) -> int:
         return 0
     lock.force_release()
     print(f"Removed lock file: {lock_path}")
+    return 0
+
+
+def _enqueue_input(store: RunStore, input_path: str, priority: int) -> int:
+    package = ResumeGenerationInput.from_json_file(input_path)
+    queue_id = store.enqueue_run(
+        run_uid=package.run_id,
+        input_json_path=str(Path(input_path).resolve()),
+        priority=priority,
+    )
+    print(json.dumps({"queue_id": queue_id, "run_id": package.run_id, "status": "QUEUED"}, indent=2))
     return 0
 
 
@@ -357,14 +547,33 @@ def main() -> int:
     if args.export:
         return _export_run(store, args.export, ROOT)
 
+    if args.validate_output:
+        return _revalidate_output(store, args.validate_output, config)
+
+    if args.queue_list:
+        print(json.dumps(store.list_queue(), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.enqueue:
+        return _enqueue_input(store, args.enqueue, args.priority)
+
     if args.login:
         login_only(config)
         return 0
 
-    if not args.input:
+    if not args.input and not args.queue_run_next and not args.retry:
         validate_inputs(config)
 
-    if args.retry:
+    queue_item = None
+    if args.queue_run_next:
+        queue_item = store.get_next_queued()
+        if queue_item is None:
+            print("No queued items.")
+            return 0
+        store.update_queue_status(queue_item["id"], status="RUNNING")
+        input_package = ResumeGenerationInput.from_json_file(queue_item["input_json_path"])
+        input_package.metadata["generation_reason"] = "queue"
+    elif args.retry:
         previous = _find_run(store, args.retry)
         if previous is None:
             print(f"Run not found: {args.retry}")
@@ -386,7 +595,7 @@ def main() -> int:
         combined_prompt=prompt_text,
         limits=_limits_from_config(config),
     )
-    preflight_details = _apply_preflight_validators(input_package, validation)
+    preflight_details = _apply_preflight_validators(input_package, validation, config)
     planned_hashes = build_input_hashes(
         base_resume=input_package.base_resume,
         job_description=input_package.job_description,
@@ -422,6 +631,29 @@ def main() -> int:
             prompt_version=input_package.prompt_version,
         )
     if duplicate:
+        duplicate_metrics = json.loads(duplicate.get("metrics_json") or "{}")
+        callback_metrics = {
+            "reused_existing_success": True,
+            "source_run_id": duplicate.get("run_uid"),
+            "source_db_id": duplicate.get("id"),
+            "artifacts": duplicate_metrics.get("artifacts", {}),
+        }
+        _post_worker_result(
+            config=config,
+            store=store,
+            input_package=input_package,
+            output=ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=duplicate["status"],
+                resume_text=duplicate.get("output_text"),
+                validation=ValidationSummary(input_passed=True),
+                metrics=callback_metrics,
+                artifacts=duplicate_metrics.get("artifacts", {}),
+            ),
+            metrics=callback_metrics,
+        )
         print("Duplicate successful generation found. Reusing existing run.")
         print(json.dumps(
             {
@@ -429,9 +661,12 @@ def main() -> int:
                 "existing_run_id": duplicate["run_uid"],
                 "status": duplicate["status"],
                 "output_hash": duplicate["output_hash"],
+                "callback": callback_metrics.get("consulting_app_callback"),
             },
             indent=2,
         ))
+        if queue_item:
+            store.update_queue_status(queue_item["id"], status="DONE")
         return 0
 
     input_package.metadata["resume_version"] = store.next_resume_version(
@@ -476,7 +711,32 @@ def main() -> int:
             error="Input validation failed",
             metrics=record.metrics,
         )
+        _post_worker_result(
+            config=config,
+            store=store,
+            input_package=input_package,
+            output=ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=record.status,
+                validation=ValidationSummary(
+                    input_passed=False,
+                    warnings=[warning.message for warning in validation.warnings],
+                    errors=[issue.message for issue in validation.issues],
+                ),
+                metrics=record.metrics,
+                artifacts=run_package.paths.as_artifacts(),
+                error=record.error_message,
+            ),
+            metrics=record.metrics,
+            result_path=run_package.paths.result_json,
+        )
+        if record.id is not None:
+            store.update_run(record.id, metrics=record.metrics)
         _print_run_summary(record, store_path)
+        if queue_item:
+            store.update_queue_status(queue_item["id"], status="FAILED", error_message=record.error_message)
         return 1
 
     record = _build_record(
@@ -524,91 +784,23 @@ def main() -> int:
             _register_artifacts(store, run_package)
             result = runner.run(record)
             raw_output = result.output_text or ""
-            output_validation = validate_resume_output(
-                raw_output,
-                candidate_name=input_package.consultant_name,
-                config=_output_validation_config(config),
+            pipeline_result = validate_generated_resume(
+                input_package=input_package,
+                raw_output=raw_output,
+                config=config,
             )
-            locked_validation = None
-            if output_validation.passed:
-                locked_validation = validate_locked_facts(
-                    base_resume=input_package.base_resume,
-                    generated_resume=output_validation.final_output,
-                    config=_locked_facts_config(config),
-                )
-                output_validation.summary.locked_facts_passed = locked_validation.passed
-                output_validation.summary.warnings.extend(locked_validation.warnings)
-                output_validation.summary.errors.extend(locked_validation.errors)
-
-            tool_truth_validation = None
-            ats_validation = None
-            if output_validation.passed:
-                validation_cfg = config.get("validation", {})
-                tool_truth_validation = validate_tool_truth(
-                    base_resume=input_package.base_resume,
-                    generated_resume=output_validation.final_output,
-                    strict_tools=validation_cfg.get("strict_tool_facts", False),
-                )
-                output_validation.summary.tool_truth_passed = tool_truth_validation.passed
-                output_validation.summary.warnings.extend(tool_truth_validation.warnings)
-                output_validation.summary.errors.extend(tool_truth_validation.errors)
-
-                ats_validation = validate_ats_alignment(
-                    job_description=input_package.job_description,
-                    generated_resume=output_validation.final_output,
-                    min_score=validation_cfg.get("min_ats_score", 75),
-                    needs_review_score=validation_cfg.get("needs_review_ats_score", 65),
-                )
-                output_validation.summary.ats_passed = ats_validation.passed
-                output_validation.summary.ats_score = ats_validation.score
-                output_validation.summary.warnings.extend(ats_validation.warnings)
-                output_validation.summary.errors.extend(ats_validation.errors)
-
-            if not output_validation.passed:
-                final_status = RunStatus.OUTPUT_VALIDATION_FAILED.value
-                failure_type = output_validation.failure_type
-            elif locked_validation and not locked_validation.passed:
-                final_status = RunStatus.LOCKED_FACTS_FAILED.value
-                failure_type = locked_validation.failure_type
-            elif tool_truth_validation and not tool_truth_validation.passed:
-                final_status = RunStatus.LOCKED_FACTS_FAILED.value
-                failure_type = tool_truth_validation.failure_type
-            elif ats_validation and ats_validation.errors:
-                final_status = RunStatus.ATS_VALIDATION_FAILED.value
-                failure_type = ats_validation.failure_type
-            elif ats_validation and ats_validation.warnings:
-                final_status = RunStatus.NEEDS_REVIEW.value
-                failure_type = None
-            else:
-                final_status = RunStatus.VALIDATION_PASSED.value
-                failure_type = None
-            error_message = "; ".join(output_validation.summary.errors) if output_validation.summary.errors else None
-            output_validation_report = output_validation.to_report()
-            if locked_validation is not None:
-                output_validation_report["locked_facts_validation"] = locked_validation.to_report()
-            if tool_truth_validation is not None:
-                output_validation_report["tool_truth_validation"] = tool_truth_validation.to_report()
-            if ats_validation is not None:
-                output_validation_report["ats_validation"] = ats_validation.to_report()
             save_result = run_manager.save_success(
                 run_package,
                 raw_output=raw_output,
-                final_output=output_validation.final_output,
+                final_output=pipeline_result.final_output,
                 metrics=result.metrics,
-                validation=output_validation.summary,
-                status=final_status,
-                failure_type=failure_type,
-                error=error_message,
-                output_validation_report=output_validation_report,
+                validation=pipeline_result.summary,
+                status=pipeline_result.status,
+                failure_type=pipeline_result.failure_type,
+                error=pipeline_result.error_message,
+                output_validation_report=pipeline_result.report,
             )
-            validation_records = list(output_validation.records)
-            if locked_validation is not None:
-                validation_records.extend(locked_validation.records)
-            if tool_truth_validation is not None:
-                validation_records.extend(tool_truth_validation.records)
-            if ats_validation is not None:
-                validation_records.extend(ats_validation.records)
-            for record_result in validation_records:
+            for record_result in pipeline_result.records:
                 store.add_validation_result(
                     run_uid=input_package.run_id,
                     validator_name=record_result.validator_name,
@@ -617,10 +809,10 @@ def main() -> int:
                     message=record_result.message,
                     details=record_result.details,
                 )
-            result.status = final_status
-            result.failure_type = failure_type
-            result.error_message = error_message
-            result.output_text = output_validation.final_output
+            result.status = pipeline_result.status
+            result.failure_type = pipeline_result.failure_type
+            result.error_message = pipeline_result.error_message
+            result.output_text = pipeline_result.final_output
             result.output_hash = save_result["hashes"].get("output_hash")
             result.metrics.update(
                 {
@@ -628,6 +820,26 @@ def main() -> int:
                     "hashes": save_result["hashes"],
                     "validation_report": save_result["validation_report"],
                 }
+            )
+            worker_output = ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=result.status,
+                resume_text=result.output_text,
+                raw_output=raw_output,
+                validation=pipeline_result.summary,
+                metrics=result.metrics,
+                artifacts=run_package.paths.as_artifacts(),
+                error=result.error_message,
+            )
+            _post_worker_result(
+                config=config,
+                store=store,
+                input_package=input_package,
+                output=worker_output,
+                metrics=result.metrics,
+                result_path=run_package.paths.result_json,
             )
             if result.id is not None:
                 store.update_run(
@@ -646,6 +858,8 @@ def main() -> int:
                     input_package.job_id,
                     input_package.run_id,
                 )
+            if queue_item:
+                store.update_queue_status(queue_item["id"], status="DONE")
     except WorkerLockError as exc:
         record.status = RunStatus.FAILED.value
         record.failure_type = FailureType.WORKER_LOCKED.value
@@ -659,7 +873,28 @@ def main() -> int:
             error=record.error_message,
             metrics=record.metrics,
         )
+        _post_worker_result(
+            config=config,
+            store=store,
+            input_package=input_package,
+            output=ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=record.status,
+                validation=ValidationSummary(input_passed=run_package.validation.passed, errors=[record.error_message]),
+                metrics=record.metrics,
+                artifacts=run_package.paths.as_artifacts(),
+                error=record.error_message,
+            ),
+            metrics=record.metrics,
+            result_path=run_package.paths.result_json,
+        )
+        if record.id is not None:
+            store.update_run(record.id, metrics=record.metrics)
         _print_run_summary(record, store_path)
+        if queue_item:
+            store.update_queue_status(queue_item["id"], status="FAILED", error_message=record.error_message)
         return 1
     except Exception as exc:
         record.status = RunStatus.FAILED.value
@@ -672,6 +907,23 @@ def main() -> int:
             error=record.error_message,
             metrics=record.metrics,
         )
+        _post_worker_result(
+            config=config,
+            store=store,
+            input_package=input_package,
+            output=ResumeGenerationOutput(
+                run_id=input_package.run_id,
+                consultant_id=input_package.consultant_id,
+                job_id=input_package.job_id,
+                status=record.status,
+                validation=ValidationSummary(input_passed=run_package.validation.passed, errors=[record.error_message]),
+                metrics=record.metrics,
+                artifacts=run_package.paths.as_artifacts(),
+                error=record.error_message,
+            ),
+            metrics=record.metrics,
+            result_path=run_package.paths.result_json,
+        )
         if record.id is not None:
             store.update_run(
                 record.id,
@@ -681,6 +933,8 @@ def main() -> int:
                 metrics=record.metrics,
             )
         _print_run_summary(record, store_path)
+        if queue_item:
+            store.update_queue_status(queue_item["id"], status="FAILED", error_message=record.error_message)
         raise
     finally:
         _ACTIVE_RUNNER = None

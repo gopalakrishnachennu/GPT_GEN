@@ -111,10 +111,7 @@ def validate_resume_output(
         locked_facts_passed=False,
         ats_passed=False,
         incomplete_output=not incomplete_result.passed,
-        warnings=[
-            *warnings,
-            "ATS validator is not implemented yet.",
-        ],
+        warnings=warnings,
         errors=errors,
     )
 

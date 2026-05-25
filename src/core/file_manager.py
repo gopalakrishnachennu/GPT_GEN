@@ -17,6 +17,7 @@ class RunPaths:
     prompt_txt: Path
     raw_output_txt: Path
     final_output_txt: Path
+    result_json: Path
     validation_report_json: Path
     metadata_json: Path
     screenshots_dir: Path
@@ -27,6 +28,7 @@ class RunPaths:
             "prompt_txt": str(self.prompt_txt),
             "raw_output_txt": str(self.raw_output_txt),
             "final_output_txt": str(self.final_output_txt),
+            "result_json": str(self.result_json),
             "validation_report_json": str(self.validation_report_json),
             "metadata_json": str(self.metadata_json),
             "screenshots_dir": str(self.screenshots_dir),
@@ -54,6 +56,7 @@ class RunFileManager:
             prompt_txt=run_dir / "prompt.txt",
             raw_output_txt=run_dir / "raw_output.txt",
             final_output_txt=run_dir / "final_output.txt",
+            result_json=run_dir / "result.json",
             validation_report_json=run_dir / "validation_report.json",
             metadata_json=run_dir / "metadata.json",
             screenshots_dir=screenshots,

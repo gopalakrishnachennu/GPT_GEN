@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,13 @@ class ResumeGenerationInput:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "ResumeGenerationInput":
         data = dict(payload)
+        allowed_fields = {item.name for item in fields(cls)}
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        metadata = dict(metadata)
+        for key in list(data.keys()):
+            if key not in allowed_fields:
+                metadata[key] = data.pop(key)
+        data["metadata"] = metadata
         data.setdefault("run_id", str(uuid.uuid4()))
         data.setdefault("consultant_id", "local_consultant")
         data.setdefault("job_id", "local_job")

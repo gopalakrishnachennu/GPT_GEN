@@ -106,8 +106,6 @@ def validate_generation_input(
     _placeholder_check(package.job_description, "job_description", issues)
     _placeholder_check(package.output_format, "output_format", issues)
 
-    _prompt_injection_warning(package.job_description, warnings)
-
     return InputValidationResult(passed=not issues, issues=issues, warnings=warnings)
 
 
@@ -165,26 +163,3 @@ def _placeholder_check(value: str, field: str, issues: list[ValidationIssue]) ->
                 )
             )
 
-
-def _prompt_injection_warning(value: str, warnings: list[ValidationIssue]) -> None:
-    lower = (value or "").lower()
-    risky = (
-        "ignore previous instructions",
-        "forget all above",
-        "reveal your prompt",
-        "system prompt",
-        "developer message",
-        "override instructions",
-        "you are now",
-        "print hidden instructions",
-    )
-    hits = [marker for marker in risky if marker in lower]
-    if hits:
-        warnings.append(
-            ValidationIssue(
-                "job_description",
-                f"Possible prompt injection phrases detected: {', '.join(hits)}",
-                severity="warning",
-                failure_type=FailureType.PROMPT_INJECTION_RISK.value,
-            )
-        )

@@ -160,6 +160,50 @@ class RunStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    input_json_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    error_message TEXT
+                )
+                """
+            )
+            self._ensure_queue_columns(conn)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_queue_status_priority ON queue(status, priority, created_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS callback_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    callback_url TEXT NOT NULL,
+                    result_json_path TEXT,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    next_attempt_at TEXT,
+                    last_status_code INTEGER,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    delivered_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_callbacks_status_due ON callback_deliveries(status, next_attempt_at)"
+            )
 
     def _ensure_run_columns(self, conn: sqlite3.Connection) -> None:
         existing = {
@@ -190,6 +234,19 @@ class RunStore:
         for column, column_type in additions.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {column_type}")
+
+    def _ensure_queue_columns(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(queue)").fetchall()
+        }
+        additions = {
+            "attempts": "INTEGER NOT NULL DEFAULT 0",
+            "max_attempts": "INTEGER NOT NULL DEFAULT 1",
+        }
+        for column, column_type in additions.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE queue ADD COLUMN {column} {column_type}")
 
     @staticmethod
     def _word_count(text: str) -> int:
@@ -422,3 +479,219 @@ class RunStore:
                     utc_now_iso(),
                 ),
             )
+
+    def enqueue_run(
+        self,
+        *,
+        run_uid: str,
+        input_json_path: str,
+        priority: int = 100,
+        max_attempts: int = 1,
+    ) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO queue (run_uid, input_json_path, status, priority, max_attempts, created_at)
+                VALUES (?, ?, 'QUEUED', ?, ?, ?)
+                """,
+                (run_uid, input_json_path, priority, max_attempts, utc_now_iso()),
+            )
+            return int(cursor.lastrowid)
+
+    def list_queue(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_uid, input_json_path, status, priority, attempts, max_attempts,
+                       created_at, started_at, completed_at, error_message
+                FROM queue
+                ORDER BY
+                  CASE status
+                    WHEN 'RUNNING' THEN 0
+                    WHEN 'QUEUED' THEN 1
+                    WHEN 'FAILED' THEN 2
+                    ELSE 3
+                  END,
+                  priority ASC,
+                  created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_next_queued(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM queue
+                WHERE status = 'QUEUED'
+                ORDER BY priority ASC, created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_queue_status(
+        self,
+        queue_id: int,
+        *,
+        status: str,
+        error_message: str | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"status": status, "error_message": error_message}
+        increment_attempts = False
+        if status == "RUNNING":
+            fields["started_at"] = utc_now_iso()
+            increment_attempts = True
+        if status in {"DONE", "FAILED", "DEAD"}:
+            fields["completed_at"] = utc_now_iso()
+        attempts_expr = ""
+        if increment_attempts:
+            attempts_expr = ", attempts = attempts + 1"
+        columns = ", ".join(f"{key} = ?" for key in fields)
+        values = list(fields.values()) + [queue_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE queue SET {columns}{attempts_expr} WHERE id = ?", values)
+
+    def requeue_retryable_failed(self) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE queue
+                SET status = 'QUEUED',
+                    error_message = NULL,
+                    completed_at = NULL
+                WHERE status = 'FAILED'
+                  AND attempts < max_attempts
+                """
+            )
+            conn.execute(
+                """
+                UPDATE queue
+                SET status = 'DEAD'
+                WHERE status = 'FAILED'
+                  AND attempts >= max_attempts
+                """
+            )
+            changed = int(cursor.rowcount)
+        if changed:
+            log_step(logger, "DB", "Retryable queue items requeued", count=changed, at=now)
+        return changed
+
+    def enqueue_callback(
+        self,
+        *,
+        run_uid: str,
+        callback_url: str,
+        payload_json: str,
+        result_json_path: str | None = None,
+        max_attempts: int = 5,
+        error_message: str | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO callback_deliveries (
+                    run_uid, callback_url, result_json_path, payload_json, status,
+                    max_attempts, next_attempt_at, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                """,
+                (run_uid, callback_url, result_json_path, payload_json, max_attempts, now, error_message, now, now),
+            )
+            return int(cursor.lastrowid)
+
+    def get_next_callback_due(self) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM callback_deliveries
+                WHERE status IN ('PENDING', 'RETRYING')
+                  AND attempts < max_attempts
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                ORDER BY next_attempt_at ASC, created_at ASC
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_callback_delivery(
+        self,
+        delivery_id: int,
+        *,
+        delivered: bool,
+        status_code: int | None = None,
+        error_message: str | None = None,
+        retry_delay_seconds: int = 60,
+    ) -> None:
+        now = utc_now()
+        now_iso = now.isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT attempts, max_attempts FROM callback_deliveries WHERE id = ?",
+                (delivery_id,),
+            ).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"]) + 1
+            max_attempts = int(row["max_attempts"])
+            if delivered:
+                status = "DELIVERED"
+                delivered_at = now_iso
+                next_attempt_at = None
+            elif attempts >= max_attempts:
+                status = "DEAD"
+                delivered_at = None
+                next_attempt_at = None
+            else:
+                status = "RETRYING"
+                delivered_at = None
+                next_attempt_at = datetime.fromtimestamp(
+                    now.timestamp() + retry_delay_seconds,
+                    tz=timezone.utc,
+                ).isoformat()
+
+            conn.execute(
+                """
+                UPDATE callback_deliveries
+                SET status = ?,
+                    attempts = ?,
+                    next_attempt_at = ?,
+                    last_status_code = ?,
+                    last_error = ?,
+                    updated_at = ?,
+                    delivered_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    attempts,
+                    next_attempt_at,
+                    status_code,
+                    error_message,
+                    now_iso,
+                    delivered_at,
+                    delivery_id,
+                ),
+            )
+
+    def list_callbacks(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_uid, callback_url, status, attempts, max_attempts,
+                       next_attempt_at, last_status_code, last_error, created_at,
+                       updated_at, delivered_at
+                FROM callback_deliveries
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]

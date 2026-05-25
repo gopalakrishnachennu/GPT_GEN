@@ -29,10 +29,24 @@ storage:
   db_path: "data/chatgen.db"
   runs_dir: "runs"
   runtime_dir: ".runtime"
+  queue_inputs_dir: ".runtime/queue_inputs"
   lock_stale_after_seconds: 3600
 
 duplicates:
   reuse_existing_success: true
+
+worker:
+  sleep_seconds: 10
+  default_priority: 100
+  max_job_attempts: 1
+  callback_batch_size: 5
+
+integrations:
+  consulting_app:
+    callback_url: ""
+    callback_timeout_seconds: 15
+    callback_retry_delay_seconds: 60
+    callback_max_attempts: 5
 
 limits:
   min_base_resume_chars: 300
@@ -57,6 +71,12 @@ validation:
   needs_review_ats_score: 65
   min_bullet_count: 6
   min_separator_count: 3
+  max_same_bullet_start: 3
+  max_generic_bullets: 2
+  max_weak_starts: 2
+  max_buzzword_hits: 0
+  max_inflated_claims: 0
+  fail_on_high_prompt_injection: true
 
 logging:
   level: "INFO"

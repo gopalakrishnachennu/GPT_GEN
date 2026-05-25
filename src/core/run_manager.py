@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from src.contracts.input_contract import ResumeGenerationInput
-from src.contracts.output_contract import ValidationSummary
+from src.contracts.output_contract import ResumeGenerationOutput, ValidationSummary
 from src.core.file_manager import RunFileManager, RunPaths
 from src.core.hash_utils import build_input_hashes, sha256_text
 from src.core.status_manager import FailureType, RunStatus
@@ -50,6 +50,21 @@ class RunManager:
         self.files.write_text(paths.prompt_txt, prompt_text)
         self.files.write_text(paths.raw_output_txt, "")
         self.files.write_text(paths.final_output_txt, "")
+        self.files.write_json(
+            paths.result_json,
+            ResumeGenerationOutput(
+                run_id=package.run_id,
+                consultant_id=package.consultant_id,
+                job_id=package.job_id,
+                status=RunStatus.PROMPT_READY.value if validation.passed else RunStatus.INPUT_VALIDATION_FAILED.value,
+                validation=ValidationSummary(
+                    input_passed=validation.passed,
+                    warnings=[warning.message for warning in validation.warnings],
+                    errors=[issue.message for issue in validation.issues],
+                ),
+                artifacts=paths.as_artifacts(),
+            ).to_dict(),
+        )
         self.files.write_json(
             paths.validation_report_json,
             {
@@ -132,6 +147,24 @@ class RunManager:
             "output_validation": None,
         }
         self.files.write_json(paths.validation_report_json, payload)
+        summary = ValidationSummary(
+            input_passed=run_package.validation.passed,
+            warnings=[warning.message for warning in run_package.validation.warnings],
+            errors=[issue.message for issue in run_package.validation.issues] or ([error] if error else []),
+        )
+        self.files.write_json(
+            paths.result_json,
+            ResumeGenerationOutput(
+                run_id=run_package.input.run_id,
+                consultant_id=run_package.input.consultant_id,
+                job_id=run_package.input.job_id,
+                status=status,
+                validation=summary,
+                metrics=metrics or {},
+                artifacts=paths.as_artifacts(),
+                error=error,
+            ).to_dict(),
+        )
         self.files.write_json(
             paths.metadata_json,
             self.build_metadata(
@@ -174,6 +207,21 @@ class RunManager:
             "output_validation": output_validation_report or validation.to_dict(),
         }
         self.files.write_json(paths.validation_report_json, report)
+        self.files.write_json(
+            paths.result_json,
+            ResumeGenerationOutput(
+                run_id=run_package.input.run_id,
+                consultant_id=run_package.input.consultant_id,
+                job_id=run_package.input.job_id,
+                status=status,
+                resume_text=final_output,
+                raw_output=raw_output,
+                validation=validation,
+                metrics=metrics,
+                artifacts=paths.as_artifacts(),
+                error=error,
+            ).to_dict(),
+        )
         metadata = self.build_metadata(
             package=run_package.input,
             status=status,

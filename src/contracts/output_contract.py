@@ -18,6 +18,7 @@ class ValidationSummary:
     format_passed: bool = False
     locked_facts_passed: bool = False
     tool_truth_passed: bool = False
+    quality_passed: bool = False
     ats_passed: bool = False
     ats_score: int | None = None
     incomplete_output: bool = False

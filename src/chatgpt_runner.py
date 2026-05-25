@@ -20,6 +20,7 @@ from src.browser import (
     wait_for_page_ready,
     write_clipboard,
 )
+from src.auth_flow import is_login_required, wait_for_manual_login
 from src.db import RunRecord, RunStore, utc_now_iso
 from src.logging_setup import (
     attach_run_log_handler,
@@ -52,6 +53,7 @@ class ChatGPTConfig:
     min_output_chars: int = 200
     paste_min_ratio: float = 0.92
     stable_checks: int = 3
+    login_wait_seconds: int = 300
 
 
 class ChatGPTRunner:
@@ -261,8 +263,15 @@ class ChatGPTRunner:
         with step_timer(logger, "NAV", "Open fresh Resume_GEN project chat"):
             self._ensure_fresh_project_chat(page)
 
-        if self._needs_login(page):
-            raise RuntimeError("ChatGPT login required. Run: python3 run.py --login")
+        if is_login_required(page):
+            if not self.config.headed:
+                raise RuntimeError("ChatGPT login required. Run: python3 run.py --login")
+            wait_for_manual_login(
+                page,
+                self.config.project_url,
+                self.config.project_name,
+                timeout_seconds=self.config.login_wait_seconds,
+            )
 
         log_step(logger, "NAV", "Session check passed", url=page.url)
         self._dismiss_overlays(page)
@@ -407,22 +416,10 @@ class ChatGPTRunner:
             raise RuntimeError("ChatGPT challenge page detected (Cloudflare).")
 
     def _needs_login(self, page: Page) -> bool:
-        url = page.url.lower()
-        if any(token in url for token in ("auth", "login", "log-in")):
-            log_warning_step(logger, "AUTH", "Login required", reason="auth_url", url=page.url)
-            return True
-
-        login_button = page.get_by_role("button", name=re.compile(r"log in|sign in", re.I))
-        if login_button.count() > 0:
-            try:
-                needs_login = login_button.first.is_visible()
-                if needs_login:
-                    log_warning_step(logger, "AUTH", "Login required", reason="login_button_visible")
-                return needs_login
-            except Exception:
-                log_warning_step(logger, "AUTH", "Login required", reason="login_button_check_failed")
-                return True
-        return False
+        needs_login = is_login_required(page)
+        if needs_login:
+            log_warning_step(logger, "AUTH", "Login required", url=page.url)
+        return needs_login
 
     def _dismiss_overlays(self, page: Page) -> None:
         for name in ("Close", "Dismiss", "Got it", "Continue", "OK", "Not now"):

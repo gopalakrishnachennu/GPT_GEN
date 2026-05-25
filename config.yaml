@@ -15,6 +15,8 @@ browser:
   min_output_chars: 200
   paste_min_ratio: 0.92
   stable_checks: 3
+  login_wait_seconds: 300
+  login_setup_wait_seconds: 600
   locale: "en-US"
   timezone: "America/Chicago"
 
@@ -25,6 +27,17 @@ inputs:
 
 storage:
   db_path: "data/chatgen.db"
+  runs_dir: "runs"
+  runtime_dir: ".runtime"
+
+limits:
+  min_base_resume_chars: 300
+  min_jd_chars: 1000
+  min_output_format_chars: 200
+  max_base_resume_chars: 40000
+  max_jd_chars: 30000
+  max_output_format_chars: 20000
+  max_prompt_chars: 90000
 
 logging:
   level: "INFO"

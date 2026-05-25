@@ -30,11 +30,26 @@ class RunRecord:
     base_resume_text: str
     output_format_text: str
     prompt_text: str
+    run_uid: str | None = None
+    consultant_id: str | None = None
+    consultant_name: str | None = None
+    market_role: str | None = None
+    job_id: str | None = None
+    job_title: str | None = None
+    job_company: str | None = None
+    job_location: str | None = None
+    prompt_version: str | None = None
     status: str = "pending"
+    failure_type: str | None = None
     output_text: str | None = None
     error_message: str | None = None
     chat_url: str | None = None
     chat_title: str | None = None
+    base_resume_hash: str | None = None
+    jd_hash: str | None = None
+    output_format_hash: str | None = None
+    prompt_hash: str | None = None
+    output_hash: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
     duration_seconds: float | None = None
@@ -61,11 +76,20 @@ class RunStore:
                 """
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT,
                     created_at TEXT NOT NULL,
                     run_date TEXT NOT NULL,
                     started_at TEXT,
                     completed_at TEXT,
                     duration_seconds REAL,
+                    consultant_id TEXT,
+                    consultant_name TEXT,
+                    market_role TEXT,
+                    job_id TEXT,
+                    job_title TEXT,
+                    job_company TEXT,
+                    job_location TEXT,
+                    prompt_version TEXT,
                     project_url TEXT NOT NULL,
                     project_name TEXT,
                     jd_text TEXT NOT NULL,
@@ -74,9 +98,15 @@ class RunStore:
                     prompt_text TEXT NOT NULL,
                     output_text TEXT,
                     status TEXT NOT NULL,
+                    failure_type TEXT,
                     error_message TEXT,
                     chat_url TEXT,
                     chat_title TEXT,
+                    base_resume_hash TEXT,
+                    jd_hash TEXT,
+                    output_format_hash TEXT,
+                    prompt_hash TEXT,
+                    output_hash TEXT,
                     jd_word_count INTEGER,
                     resume_word_count INTEGER,
                     output_word_count INTEGER,
@@ -93,6 +123,61 @@ class RunStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)"
             )
+            self._ensure_run_columns(conn)
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_run_uid ON runs(run_uid)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS run_artifacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    artifact_type TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS validation_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    validator_name TEXT NOT NULL,
+                    passed INTEGER NOT NULL,
+                    severity TEXT,
+                    message TEXT,
+                    details_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def _ensure_run_columns(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        additions = {
+            "run_uid": "TEXT",
+            "consultant_id": "TEXT",
+            "consultant_name": "TEXT",
+            "market_role": "TEXT",
+            "job_id": "TEXT",
+            "job_title": "TEXT",
+            "job_company": "TEXT",
+            "job_location": "TEXT",
+            "prompt_version": "TEXT",
+            "failure_type": "TEXT",
+            "base_resume_hash": "TEXT",
+            "jd_hash": "TEXT",
+            "output_format_hash": "TEXT",
+            "prompt_hash": "TEXT",
+            "output_hash": "TEXT",
+        }
+        for column, column_type in additions.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {column_type}")
 
     @staticmethod
     def _word_count(text: str) -> int:
@@ -111,21 +196,33 @@ class RunStore:
             cursor = conn.execute(
                 """
                 INSERT INTO runs (
-                    created_at, run_date, started_at, completed_at, duration_seconds,
+                    run_uid, created_at, run_date, started_at, completed_at, duration_seconds,
+                    consultant_id, consultant_name, market_role, job_id,
+                    job_title, job_company, job_location, prompt_version,
                     project_url, project_name, jd_text, base_resume_text,
                     output_format_text, prompt_text, output_text, status,
-                    error_message, chat_url, chat_title,
+                    failure_type, error_message, chat_url, chat_title,
+                    base_resume_hash, jd_hash, output_format_hash, prompt_hash, output_hash,
                     jd_word_count, resume_word_count, output_word_count,
                     jd_char_count, resume_char_count, output_char_count,
                     metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    record.run_uid,
                     created_at,
                     run_date,
                     record.started_at,
                     record.completed_at,
                     record.duration_seconds,
+                    record.consultant_id,
+                    record.consultant_name,
+                    record.market_role,
+                    record.job_id,
+                    record.job_title,
+                    record.job_company,
+                    record.job_location,
+                    record.prompt_version,
                     record.project_url,
                     record.project_name,
                     record.jd_text,
@@ -134,9 +231,15 @@ class RunStore:
                     record.prompt_text,
                     record.output_text,
                     record.status,
+                    record.failure_type,
                     record.error_message,
                     record.chat_url,
                     record.chat_title,
+                    record.base_resume_hash,
+                    record.jd_hash,
+                    record.output_format_hash,
+                    record.prompt_hash,
+                    record.output_hash,
                     self._word_count(record.jd_text),
                     self._word_count(record.base_resume_text),
                     self._word_count(record.output_text or ""),
@@ -180,10 +283,62 @@ class RunStore:
                 return None
             return dict(row)
 
+    def get_run_by_uid(self, run_uid: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_uid = ?", (run_uid,)).fetchone()
+            if row is None:
+                return None
+            return dict(row)
+
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, created_at, run_date, status, chat_title, duration_seconds, output_word_count FROM runs ORDER BY id DESC LIMIT ?",
+                """
+                SELECT id, run_uid, created_at, run_date, status, failure_type,
+                       consultant_id, job_id, chat_title, duration_seconds,
+                       output_word_count
+                FROM runs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def add_artifact(self, run_uid: str, artifact_type: str, file_path: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO run_artifacts (run_uid, artifact_type, file_path, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_uid, artifact_type, file_path, utc_now_iso()),
+            )
+
+    def add_validation_result(
+        self,
+        *,
+        run_uid: str,
+        validator_name: str,
+        passed: bool,
+        severity: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO validation_results (
+                    run_uid, validator_name, passed, severity, message, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_uid,
+                    validator_name,
+                    1 if passed else 0,
+                    severity,
+                    message,
+                    json.dumps(details or {}, ensure_ascii=False),
+                    utc_now_iso(),
+                ),
+            )

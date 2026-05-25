@@ -1,6 +1,8 @@
 .browser_profile/
 output/
 data/*.db
+runs/
+.runtime/
 __pycache__/
 *.pyc
 .env

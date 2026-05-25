@@ -86,6 +86,21 @@ def _input_package() -> ResumeGenerationInput:
         consultant_id="consultant-1",
         job_id="job-1",
         market_role="Senior DevOps Engineer",
+        project_id="resume_gen",
+        project_name="Resume_GEN",
+        project_url="https://chatgpt.com/g/g-p-resume/project",
+        resolved_project_name="Resume_GEN",
+        resolved_project_url="https://chatgpt.com/g/g-p-resume/project",
+        output_format_profile="devops_terminal",
+        project_type="resume",
+        project_config_snapshot={
+            "project_id": "resume_gen",
+            "project_name": "Resume_GEN",
+            "project_url": "https://chatgpt.com/g/g-p-resume/project",
+            "prompt_version": "resume_prompt_v2",
+            "output_format_profile": "devops_terminal",
+            "project_type": "resume",
+        },
         base_resume=BASE_RESUME,
         job_description="Requirements: AWS Azure GCP Kubernetes Terraform Docker GitLab CI/CD Datadog Prometheus.",
         output_format="Plain text resume format.",
@@ -126,6 +141,8 @@ class PipelineContractTests(unittest.TestCase):
             self.assertEqual(result_payload["run_id"], "run-test")
             self.assertEqual(result_payload["status"], RunStatus.VALIDATION_PASSED.value)
             self.assertEqual(result_payload["resume_text"], FINAL_RESUME)
+            self.assertEqual(result_payload["project"]["project_id"], "resume_gen")
+            self.assertEqual(result_payload["project"]["output_format_profile"], "devops_terminal")
 
 
 if __name__ == "__main__":

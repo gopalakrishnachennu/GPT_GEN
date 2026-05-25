@@ -1,6 +1,24 @@
 chatgpt:
+  default_project: "resume_gen"
   project_url: "https://chatgpt.com/g/g-p-6a133e01effc8191944a60903b7d8ac6-resume-gen/project"
   project_name: "Resume_GEN"
+
+projects:
+  resume_gen:
+    project_name: "Resume_GEN"
+    project_url: "https://chatgpt.com/g/g-p-6a133e01effc8191944a60903b7d8ac6-resume-gen/project"
+    prompt_version: "resume_prompt_v2"
+    output_format_profile: "devops_terminal"
+    project_type: "resume"
+    enabled: true
+    description: "Default IT resume generation project"
+    allowed_market_roles:
+      - "DevOps Engineer"
+      - "Senior DevOps Engineer"
+      - "Cloud Engineer"
+      - "SRE"
+      - "Platform Engineer"
+      - "Local Resume Generation"
 
 browser:
   headed: true

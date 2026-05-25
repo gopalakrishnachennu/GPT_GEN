@@ -14,8 +14,29 @@ def _write_config(tmp: str) -> Path:
     root = Path(tmp)
     config = {
         "chatgpt": {
-            "project_url": "https://chatgpt.com/example/project",
+            "default_project": "resume_gen",
+            "project_url": "https://chatgpt.com/g/g-p-example/project",
             "project_name": "Resume_GEN",
+        },
+        "projects": {
+            "resume_gen": {
+                "project_url": "https://chatgpt.com/g/g-p-example/project",
+                "project_name": "Resume_GEN",
+                "prompt_version": "resume_prompt_v2",
+                "output_format_profile": "devops_terminal",
+                "project_type": "resume",
+                "enabled": True,
+                "allowed_market_roles": ["DevOps Engineer"],
+            },
+            "sales_resume_gen": {
+                "project_url": "https://chatgpt.com/g/g-p-sales/project",
+                "project_name": "Sales_Resume_GEN",
+                "prompt_version": "sales_prompt_v1",
+                "output_format_profile": "sales_terminal",
+                "project_type": "resume",
+                "enabled": True,
+                "allowed_market_roles": ["Sales Executive"],
+            },
         },
         "browser": {
             "profile_dir": str(root / ".browser_profile"),
@@ -62,6 +83,7 @@ class ApiSmokeTests(unittest.TestCase):
 
             payload = {
                 "run_id": "api-smoke-run",
+                "project_id": "resume_gen",
                 "consultant_id": "consultant-1",
                 "consultant_name": "Example Candidate",
                 "job_id": "job-1",
@@ -77,10 +99,109 @@ class ApiSmokeTests(unittest.TestCase):
             self.assertEqual(body["run_id"], "api-smoke-run")
             self.assertEqual(body["status"], "QUEUED")
             self.assertTrue(Path(body["input_json_path"]).exists())
+            input_text = Path(body["input_json_path"]).read_text(encoding="utf-8")
+            self.assertIn("resume_gen", input_text)
+            self.assertIn("resolved_project_url", input_text)
+            self.assertIn("project_config_snapshot", input_text)
 
             queued = client.get("/runs/api-smoke-run")
             self.assertEqual(queued.status_code, 200)
             self.assertEqual(queued.json()["status"], "QUEUED")
+
+    def test_generate_resume_rejects_unknown_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(_write_config(tmp))
+            client = TestClient(app)
+            response = client.post(
+                "/generate-resume",
+                json={
+                    "project_id": "unknown_project",
+                    "consultant_id": "consultant-1",
+                    "job_id": "job-1",
+                    "market_role": "DevOps Engineer",
+                    "base_resume": "resume",
+                    "job_description": "job",
+                    "output_format": "format",
+                },
+            )
+            self.assertEqual(response.status_code, 422)
+
+    def test_generate_resume_rejects_project_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(_write_config(tmp))
+            client = TestClient(app)
+            response = client.post(
+                "/generate-resume",
+                json={
+                    "project_url": "https://chatgpt.com/g/g-p-example/project",
+                    "consultant_id": "consultant-1",
+                    "job_id": "job-1",
+                    "market_role": "DevOps Engineer",
+                    "base_resume": "resume",
+                    "job_description": "job",
+                    "output_format": "format",
+                },
+            )
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(
+                response.json()["detail"],
+                "project_url is not allowed in public API requests. Use project_id.",
+            )
+
+    def test_generate_resume_rejects_unknown_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(_write_config(tmp))
+            client = TestClient(app)
+            response = client.post(
+                "/generate-resume",
+                json={
+                    "consultant_id": "consultant-1",
+                    "job_id": "job-1",
+                    "market_role": "DevOps Engineer",
+                    "base_resume": "resume",
+                    "job_description": "job",
+                    "output_format": "format",
+                    "unexpected": "value",
+                },
+            )
+            self.assertEqual(response.status_code, 422)
+
+    def test_generate_resume_uses_default_project_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(_write_config(tmp))
+            client = TestClient(app)
+            response = client.post(
+                "/generate-resume",
+                json={
+                    "consultant_id": "consultant-1",
+                    "job_id": "job-1",
+                    "market_role": "DevOps Engineer",
+                    "base_resume": "resume",
+                    "job_description": "job",
+                    "output_format": "format",
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            input_text = Path(response.json()["input_json_path"]).read_text(encoding="utf-8")
+            self.assertIn('"project_id": "resume_gen"', input_text)
+
+    def test_generate_resume_rejects_disallowed_market_role(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(_write_config(tmp))
+            client = TestClient(app)
+            response = client.post(
+                "/generate-resume",
+                json={
+                    "project_id": "resume_gen",
+                    "consultant_id": "consultant-1",
+                    "job_id": "job-1",
+                    "market_role": "Sales Executive",
+                    "base_resume": "resume",
+                    "job_description": "job",
+                    "output_format": "format",
+                },
+            )
+            self.assertEqual(response.status_code, 422)
 
 
 if __name__ == "__main__":

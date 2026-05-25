@@ -38,7 +38,12 @@ class RunRecord:
     job_title: str | None = None
     job_company: str | None = None
     job_location: str | None = None
+    project_id: str | None = None
     prompt_version: str | None = None
+    output_format_profile: str | None = None
+    project_type: str | None = None
+    project_config_snapshot_json: str | None = None
+    duplicate_key: str | None = None
     status: str = "pending"
     failure_type: str | None = None
     output_text: str | None = None
@@ -93,9 +98,14 @@ class RunStore:
                     job_title TEXT,
                     job_company TEXT,
                     job_location TEXT,
+                    project_id TEXT,
                     prompt_version TEXT,
                     project_url TEXT NOT NULL,
                     project_name TEXT,
+                    output_format_profile TEXT,
+                    project_type TEXT,
+                    project_config_snapshot_json TEXT,
+                    duplicate_key TEXT,
                     jd_text TEXT NOT NULL,
                     base_resume_text TEXT NOT NULL,
                     output_format_text TEXT NOT NULL,
@@ -219,7 +229,12 @@ class RunStore:
             "job_title": "TEXT",
             "job_company": "TEXT",
             "job_location": "TEXT",
+            "project_id": "TEXT",
             "prompt_version": "TEXT",
+            "output_format_profile": "TEXT",
+            "project_type": "TEXT",
+            "project_config_snapshot_json": "TEXT",
+            "duplicate_key": "TEXT",
             "failure_type": "TEXT",
             "base_resume_hash": "TEXT",
             "jd_hash": "TEXT",
@@ -267,8 +282,9 @@ class RunStore:
                 INSERT INTO runs (
                     run_uid, created_at, run_date, started_at, completed_at, duration_seconds,
                     consultant_id, consultant_name, market_role, job_id,
-                    job_title, job_company, job_location, prompt_version,
-                    project_url, project_name, jd_text, base_resume_text,
+                    job_title, job_company, job_location, project_id, prompt_version,
+                    project_url, project_name, output_format_profile, project_type,
+                    project_config_snapshot_json, duplicate_key, jd_text, base_resume_text,
                     output_format_text, prompt_text, output_text, status,
                     failure_type, error_message, chat_url, chat_title,
                     base_resume_hash, jd_hash, output_format_hash, prompt_hash, output_hash,
@@ -276,7 +292,7 @@ class RunStore:
                     jd_word_count, resume_word_count, output_word_count,
                     jd_char_count, resume_char_count, output_char_count,
                     metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.run_uid,
@@ -292,9 +308,14 @@ class RunStore:
                     record.job_title,
                     record.job_company,
                     record.job_location,
+                    record.project_id,
                     record.prompt_version,
                     record.project_url,
                     record.project_name,
+                    record.output_format_profile,
+                    record.project_type,
+                    record.project_config_snapshot_json,
+                    record.duplicate_key,
                     record.jd_text,
                     record.base_resume_text,
                     record.output_format_text,
@@ -370,7 +391,8 @@ class RunStore:
                 """
                 SELECT id, run_uid, created_at, run_date, status, failure_type,
                        consultant_id, job_id, resume_version, is_latest,
-                       generation_reason, chat_title, duration_seconds,
+                       generation_reason, project_id, project_name, output_format_profile,
+                       project_type, chat_title, duration_seconds,
                        output_word_count
                 FROM runs
                 ORDER BY id DESC
@@ -389,10 +411,50 @@ class RunStore:
         jd_hash: str,
         output_format_hash: str,
         prompt_version: str,
+        project_id: str | None = None,
+        project_url: str | None = None,
+        output_format_profile: str | None = None,
+        duplicate_key: str | None = None,
     ) -> dict[str, Any] | None:
+        if duplicate_key:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT *
+                    FROM runs
+                    WHERE duplicate_key = ?
+                      AND status IN ('VALIDATION_PASSED', 'NEEDS_REVIEW')
+                      AND is_latest = 1
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (duplicate_key,),
+                ).fetchone()
+                return dict(row) if row else None
+
+        project_filter = ""
+        params: list[Any] = [
+            consultant_id,
+            job_id,
+            base_resume_hash,
+            jd_hash,
+            output_format_hash,
+            prompt_version,
+        ]
+        if project_id:
+            project_filter = "AND (COALESCE(project_id, '') = ? OR (project_id IS NULL AND project_url = ?))"
+            params.append(project_id)
+            params.append(project_url or "")
+        elif project_url:
+            project_filter = "AND project_url = ?"
+            params.append(project_url)
+        profile_filter = ""
+        if output_format_profile:
+            profile_filter = "AND COALESCE(output_format_profile, '') = ?"
+            params.append(output_format_profile)
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM runs
                 WHERE consultant_id = ?
@@ -401,45 +463,58 @@ class RunStore:
                   AND jd_hash = ?
                   AND output_format_hash = ?
                   AND prompt_version = ?
+                  {project_filter}
+                  {profile_filter}
                   AND status IN ('VALIDATION_PASSED', 'NEEDS_REVIEW')
                   AND is_latest = 1
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (
-                    consultant_id,
-                    job_id,
-                    base_resume_hash,
-                    jd_hash,
-                    output_format_hash,
-                    prompt_version,
-                ),
+                params,
             ).fetchone()
             return dict(row) if row else None
 
-    def next_resume_version(self, consultant_id: str, job_id: str) -> int:
+    def next_resume_version(self, consultant_id: str, job_id: str, project_id: str | None = None) -> int:
+        project_filter = ""
+        params: list[Any] = [consultant_id, job_id]
+        if project_id:
+            project_filter = "AND COALESCE(project_id, '') = ?"
+            params.append(project_id)
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT MAX(resume_version) AS max_version
                 FROM runs
                 WHERE consultant_id = ? AND job_id = ?
+                  {project_filter}
                 """,
-                (consultant_id, job_id),
+                params,
             ).fetchone()
             return int(row["max_version"] or 0) + 1
 
-    def mark_previous_not_latest(self, consultant_id: str, job_id: str, current_run_uid: str) -> None:
+    def mark_previous_not_latest(
+        self,
+        consultant_id: str,
+        job_id: str,
+        current_run_uid: str,
+        project_id: str | None = None,
+    ) -> None:
+        project_filter = ""
+        params: list[Any] = [consultant_id, job_id, current_run_uid]
+        if project_id:
+            project_filter = "AND COALESCE(project_id, '') = ?"
+            params.append(project_id)
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE runs
                 SET is_latest = 0
                 WHERE consultant_id = ?
                   AND job_id = ?
                   AND run_uid != ?
+                  {project_filter}
                 """,
-                (consultant_id, job_id, current_run_uid),
+                params,
             )
 
     def add_artifact(self, run_uid: str, artifact_type: str, file_path: str) -> None:

@@ -9,7 +9,7 @@ from typing import Any
 from src.contracts.input_contract import ResumeGenerationInput
 from src.contracts.output_contract import ResumeGenerationOutput, ValidationSummary
 from src.core.file_manager import RunFileManager, RunPaths
-from src.core.hash_utils import build_input_hashes, sha256_text
+from src.core.hash_utils import build_duplicate_key, build_input_hashes, sha256_text
 from src.core.status_manager import FailureType, RunStatus
 from src.logging_setup import get_logger, log_step
 from src.validators.input_validator import InputValidationResult
@@ -45,6 +45,16 @@ class RunManager:
             output_format=package.output_format,
             prompt_text=prompt_text,
         )
+        hashes["duplicate_key"] = build_duplicate_key(
+            project_id=package.project_id,
+            consultant_id=package.consultant_id,
+            job_id=package.job_id,
+            base_resume_hash=hashes["base_resume_hash"],
+            jd_hash=hashes["jd_hash"],
+            output_format_hash=hashes["output_format_hash"],
+            prompt_version=package.prompt_version,
+            output_format_profile=package.output_format_profile,
+        )
 
         self.files.write_json(paths.input_json, package.to_dict())
         self.files.write_text(paths.prompt_txt, prompt_text)
@@ -57,6 +67,13 @@ class RunManager:
                 consultant_id=package.consultant_id,
                 job_id=package.job_id,
                 status=RunStatus.PROMPT_READY.value if validation.passed else RunStatus.INPUT_VALIDATION_FAILED.value,
+                project_id=package.project_id,
+                project_name=package.resolved_project_name or package.project_name,
+                project_url=package.resolved_project_url or package.project_url,
+                prompt_version=package.prompt_version,
+                output_format_profile=package.output_format_profile,
+                project_type=package.project_type,
+                project=package.project_config_snapshot,
                 validation=ValidationSummary(
                     input_passed=validation.passed,
                     warnings=[warning.message for warning in validation.warnings],
@@ -117,8 +134,13 @@ class RunManager:
             "job_title": package.job_title,
             "job_company": package.job_company,
             "market_role": package.market_role,
+            "project_id": package.project_id,
+            "project_name": package.resolved_project_name or package.project_name,
+            "project_url": package.resolved_project_url or package.project_url,
             "prompt_version": package.prompt_version,
-            "project_name": package.project_name,
+            "output_format_profile": package.output_format_profile,
+            "project_type": package.project_type,
+            "project": package.project_config_snapshot,
             "generation_mode": package.generation_mode,
             "status": status,
             "failure_type": failure_type,
@@ -159,6 +181,13 @@ class RunManager:
                 consultant_id=run_package.input.consultant_id,
                 job_id=run_package.input.job_id,
                 status=status,
+                project_id=run_package.input.project_id,
+                project_name=run_package.input.resolved_project_name or run_package.input.project_name,
+                project_url=run_package.input.resolved_project_url or run_package.input.project_url,
+                prompt_version=run_package.input.prompt_version,
+                output_format_profile=run_package.input.output_format_profile,
+                project_type=run_package.input.project_type,
+                project=run_package.input.project_config_snapshot,
                 validation=summary,
                 metrics=metrics or {},
                 artifacts=paths.as_artifacts(),
@@ -214,6 +243,13 @@ class RunManager:
                 consultant_id=run_package.input.consultant_id,
                 job_id=run_package.input.job_id,
                 status=status,
+                project_id=run_package.input.project_id,
+                project_name=run_package.input.resolved_project_name or run_package.input.project_name,
+                project_url=run_package.input.resolved_project_url or run_package.input.project_url,
+                prompt_version=run_package.input.prompt_version,
+                output_format_profile=run_package.input.output_format_profile,
+                project_type=run_package.input.project_type,
+                project=run_package.input.project_config_snapshot,
                 resume_text=final_output,
                 raw_output=raw_output,
                 validation=validation,

@@ -31,3 +31,27 @@ def build_input_hashes(
         "output_format_hash": sha256_text(output_format),
         "prompt_hash": sha256_text(prompt_text),
     }
+
+
+def build_duplicate_key(
+    *,
+    project_id: str | None,
+    consultant_id: str,
+    job_id: str,
+    base_resume_hash: str,
+    jd_hash: str,
+    output_format_hash: str,
+    prompt_version: str | None,
+    output_format_profile: str | None,
+) -> str:
+    parts = [
+        project_id or "",
+        consultant_id,
+        job_id,
+        base_resume_hash,
+        jd_hash,
+        output_format_hash,
+        prompt_version or "",
+        output_format_profile or "",
+    ]
+    return sha256_text("\n".join(parts))

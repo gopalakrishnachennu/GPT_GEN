@@ -23,8 +23,9 @@ from src.chatgpt_runner import ChatGPTConfig, ChatGPTRunner
 from src.contracts.input_contract import ResumeGenerationInput
 from src.contracts.output_contract import ResumeGenerationOutput, ValidationSummary
 from src.core.output_pipeline import validate_generated_resume
+from src.core.project_registry import apply_resolved_project, has_resolved_project, resolve_default_project, resolve_project
 from src.core.run_manager import RunManager, RunPackage, first_failure_type
-from src.core.hash_utils import build_input_hashes
+from src.core.hash_utils import build_duplicate_key, build_input_hashes
 from src.core.status_manager import FailureType, RunStatus
 from src.core.worker_lock import WorkerLock, WorkerLockError
 from src.db import RunRecord, RunStore
@@ -153,16 +154,17 @@ def _load_input_package(config: dict[str, Any], input_path: str | None) -> Resum
     if input_path:
         package = ResumeGenerationInput.from_json_file(input_path)
         if not package.project_name:
-            package.project_name = config["chatgpt"]["project_name"]
+            package.project_name = resolve_default_project(config).project_name
         return package
 
     _, jd_text, resume_text, output_format_text = build_prompt(config)
+    default_project = resolve_default_project(config)
     return ResumeGenerationInput.from_local_files(
         base_resume=resume_text,
         job_description=jd_text,
         output_format=output_format_text,
-        project_name=config["chatgpt"]["project_name"],
-        prompt_version=config.get("prompt", {}).get("version", "resume_prompt_v2"),
+        project_name=default_project.project_name,
+        prompt_version=default_project.prompt_version,
     )
 
 
@@ -178,6 +180,7 @@ def _build_record(
     hashes = run_package.hashes
     return RunRecord(
         run_uid=package.run_id,
+        project_id=package.project_id,
         consultant_id=package.consultant_id,
         consultant_name=package.consultant_name,
         market_role=package.market_role,
@@ -186,8 +189,12 @@ def _build_record(
         job_company=package.job_company,
         job_location=package.job_location,
         prompt_version=package.prompt_version,
-        project_url=config["chatgpt"]["project_url"],
-        project_name=config["chatgpt"]["project_name"],
+        output_format_profile=package.output_format_profile,
+        project_type=package.project_type,
+        project_config_snapshot_json=json.dumps(package.project_config_snapshot or {}, ensure_ascii=False),
+        duplicate_key=hashes.get("duplicate_key"),
+        project_url=package.resolved_project_url or package.project_url or config["chatgpt"]["project_url"],
+        project_name=package.resolved_project_name or package.project_name or config["chatgpt"]["project_name"],
         jd_text=package.job_description,
         base_resume_text=package.base_resume,
         output_format_text=package.output_format,
@@ -207,6 +214,7 @@ def _build_record(
             "run_dir": str(run_package.paths.run_dir),
             "artifacts": run_package.paths.as_artifacts(),
             "input_validation": run_package.validation.to_dict(),
+            "project": package.project_config_snapshot,
         },
     )
 
@@ -214,6 +222,18 @@ def _build_record(
 def _register_artifacts(store: RunStore, run_package: RunPackage) -> None:
     for artifact_type, path in run_package.paths.as_artifacts().items():
         store.add_artifact(run_package.input.run_id, artifact_type, path)
+
+
+def _project_output_fields(input_package: ResumeGenerationInput) -> dict[str, Any]:
+    return {
+        "project_id": input_package.project_id,
+        "project_name": input_package.resolved_project_name or input_package.project_name,
+        "project_url": input_package.resolved_project_url or input_package.project_url,
+        "prompt_version": input_package.prompt_version,
+        "output_format_profile": input_package.output_format_profile,
+        "project_type": input_package.project_type,
+        "project": input_package.project_config_snapshot,
+    }
 
 
 def _post_worker_result(
@@ -328,6 +348,9 @@ def _revalidate_output(store: RunStore, run_ref: str, config: dict[str, Any]) ->
                 "consultant_id": run.get("consultant_id") or "unknown",
                 "job_id": run.get("job_id") or "unknown",
                 "market_role": run.get("market_role") or "unknown",
+                "project_id": run.get("project_id"),
+                "project_name": run.get("project_name") or "Resume_GEN",
+                "project_url": run.get("project_url"),
                 "base_resume": run.get("base_resume_text") or "",
                 "job_description": run.get("jd_text") or "",
                 "output_format": run.get("output_format_text") or "",
@@ -381,6 +404,7 @@ def _revalidate_output(store: RunStore, run_ref: str, config: dict[str, Any]) ->
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=pipeline_result.status,
+                **_project_output_fields(input_package),
                 resume_text=pipeline_result.final_output,
                 raw_output=raw_output,
                 validation=pipeline_result.summary,
@@ -426,7 +450,11 @@ def _doctor(config: dict[str, Any], root: Path, store: RunStore) -> int:
     chrome_app = Path("/Applications/Google Chrome.app")
     checks.append(("Chrome app", chrome_app.exists() or shutil.which("google-chrome") is not None, "channel=chrome"))
     checks.append(("Browser profile folder", Path(config["browser"]["profile_dir"]).exists(), config["browser"]["profile_dir"]))
-    checks.append(("ChatGPT project URL", bool(config["chatgpt"].get("project_url")), config["chatgpt"].get("project_url", "")))
+    try:
+        default_project = resolve_default_project(config)
+        checks.append(("ChatGPT project URL", True, f"{default_project.project_id}: {default_project.project_url}"))
+    except Exception as exc:
+        checks.append(("ChatGPT project URL", False, str(exc)))
     checks.append(("SQLite DB reachable", store.db_path.exists(), str(store.db_path)))
     checks.append(("inputs folder", (root / "inputs").exists(), str(root / "inputs")))
     checks.append(("runs folder", (root / config["storage"].get("runs_dir", "runs")).exists(), config["storage"].get("runs_dir", "runs")))
@@ -478,27 +506,27 @@ def login_only(config: dict) -> None:
     from playwright.sync_api import sync_playwright
 
     browser_cfg = config["browser"]
-    project = config["chatgpt"]
+    project = resolve_default_project(config)
     wait_seconds = browser_cfg.get("login_setup_wait_seconds", 600)
 
     log_step(
         logger,
         "LOGIN",
         "Opening browser for manual login",
-        project_url=project["project_url"],
+        project_url=project.project_url,
         wait_seconds=wait_seconds,
     )
 
     with sync_playwright() as playwright:
         context = launch_context(playwright, browser_cfg)
         page = get_or_create_page(context)
-        page.goto(project["project_url"], wait_until="domcontentloaded", timeout=60000)
+        page.goto(project.project_url, wait_until="domcontentloaded", timeout=60000)
         wait_for_page_ready(page)
 
         wait_for_manual_login(
             page,
-            project["project_url"],
-            project["project_name"],
+            project.project_url,
+            project.project_name,
             timeout_seconds=wait_seconds,
         )
 
@@ -589,6 +617,8 @@ def main() -> int:
         input_package.metadata["generation_reason"] = "retry"
     else:
         input_package = _load_input_package(config, args.input)
+    if not has_resolved_project(input_package):
+        apply_resolved_project(input_package, resolve_project(config, input_package))
     prompt_text = build_prompt_from_package(input_package)
     validation = validate_generation_input(
         input_package,
@@ -601,6 +631,16 @@ def main() -> int:
         job_description=input_package.job_description,
         output_format=input_package.output_format,
         prompt_text=prompt_text,
+    )
+    planned_hashes["duplicate_key"] = build_duplicate_key(
+        project_id=input_package.project_id,
+        consultant_id=input_package.consultant_id,
+        job_id=input_package.job_id,
+        base_resume_hash=planned_hashes["base_resume_hash"],
+        jd_hash=planned_hashes["jd_hash"],
+        output_format_hash=planned_hashes["output_format_hash"],
+        prompt_version=input_package.prompt_version,
+        output_format_profile=input_package.output_format_profile,
     )
     if args.dry_run:
         print("Input validation passed." if validation.passed else "Input validation failed.")
@@ -621,7 +661,11 @@ def main() -> int:
         return 0 if validation.passed else 1
 
     duplicate = None
-    if not args.retry and config.get("duplicates", {}).get("reuse_existing_success", True):
+    if (
+        not args.retry
+        and not input_package.force_regenerate
+        and config.get("duplicates", {}).get("reuse_existing_success", True)
+    ):
         duplicate = store.find_duplicate_success(
             consultant_id=input_package.consultant_id,
             job_id=input_package.job_id,
@@ -629,6 +673,10 @@ def main() -> int:
             jd_hash=planned_hashes["jd_hash"],
             output_format_hash=planned_hashes["output_format_hash"],
             prompt_version=input_package.prompt_version,
+            project_id=input_package.project_id,
+            project_url=input_package.resolved_project_url or input_package.project_url,
+            output_format_profile=input_package.output_format_profile,
+            duplicate_key=planned_hashes["duplicate_key"],
         )
     if duplicate:
         duplicate_metrics = json.loads(duplicate.get("metrics_json") or "{}")
@@ -647,6 +695,7 @@ def main() -> int:
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=duplicate["status"],
+                **_project_output_fields(input_package),
                 resume_text=duplicate.get("output_text"),
                 validation=ValidationSummary(input_passed=True),
                 metrics=callback_metrics,
@@ -672,6 +721,7 @@ def main() -> int:
     input_package.metadata["resume_version"] = store.next_resume_version(
         input_package.consultant_id,
         input_package.job_id,
+        input_package.project_id,
     )
     input_package.metadata.setdefault("generation_reason", "new")
     input_package.metadata["is_latest"] = True
@@ -720,6 +770,7 @@ def main() -> int:
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=record.status,
+                **_project_output_fields(input_package),
                 validation=ValidationSummary(
                     input_passed=False,
                     warnings=[warning.message for warning in validation.warnings],
@@ -748,8 +799,8 @@ def main() -> int:
 
     browser_cfg = config["browser"]
     runner_cfg = ChatGPTConfig(
-        project_url=config["chatgpt"]["project_url"],
-        project_name=config["chatgpt"]["project_name"],
+        project_url=input_package.resolved_project_url or input_package.project_url or config["chatgpt"]["project_url"],
+        project_name=input_package.resolved_project_name or input_package.project_name or config["chatgpt"]["project_name"],
         headed=browser_cfg.get("headed", True),
         slow_mo_ms=browser_cfg.get("slow_mo_ms", 40),
         profile_dir=str(ROOT / browser_cfg["profile_dir"]),
@@ -826,6 +877,7 @@ def main() -> int:
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=result.status,
+                **_project_output_fields(input_package),
                 resume_text=result.output_text,
                 raw_output=raw_output,
                 validation=pipeline_result.summary,
@@ -857,6 +909,7 @@ def main() -> int:
                     input_package.consultant_id,
                     input_package.job_id,
                     input_package.run_id,
+                    input_package.project_id,
                 )
             if queue_item:
                 store.update_queue_status(queue_item["id"], status="DONE")
@@ -882,6 +935,7 @@ def main() -> int:
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=record.status,
+                **_project_output_fields(input_package),
                 validation=ValidationSummary(input_passed=run_package.validation.passed, errors=[record.error_message]),
                 metrics=record.metrics,
                 artifacts=run_package.paths.as_artifacts(),
@@ -916,6 +970,7 @@ def main() -> int:
                 consultant_id=input_package.consultant_id,
                 job_id=input_package.job_id,
                 status=record.status,
+                **_project_output_fields(input_package),
                 validation=ValidationSummary(input_passed=run_package.validation.passed, errors=[record.error_message]),
                 metrics=record.metrics,
                 artifacts=run_package.paths.as_artifacts(),

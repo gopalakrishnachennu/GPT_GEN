@@ -8,14 +8,39 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.contracts.input_contract import ResumeGenerationInput
+from src.core.project_registry import ProjectResolutionError, apply_resolved_project, resolve_project
 from src.db import RunStore
 from src.prompt_builder import load_config
+
+
+class GenerateResumeRequest(BaseModel):
+    run_id: str | None = None
+    project_id: str | None = None
+    consultant_id: str
+    consultant_name: str | None = None
+    market_role: str
+    job_id: str
+    job_title: str | None = None
+    job_company: str | None = None
+    job_location: str | None = None
+    base_resume: str
+    job_description: str
+    output_format: str
+    strict_locked_facts: bool = True
+    force_regenerate: bool = False
+    callback_url: str | None = None
+    priority: int | None = None
+    max_attempts: int | None = None
+    metadata: dict[str, Any] | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 def _load_store(config: dict[str, Any]) -> RunStore:
@@ -55,13 +80,21 @@ def create_app(config_path: str | Path = ROOT / "config.yaml") -> FastAPI:
 
     @app.post("/generate-resume")
     def generate_resume(payload: dict[str, Any]) -> dict[str, Any]:
+        if "project_url" in payload:
+            raise HTTPException(
+                status_code=422,
+                detail="project_url is not allowed in public API requests. Use project_id.",
+            )
         try:
-            package = ResumeGenerationInput.from_dict(payload)
-        except TypeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            request = GenerateResumeRequest.model_validate(payload)
+            request_payload = request.model_dump(exclude_none=True)
+            package = ResumeGenerationInput.from_dict(request_payload)
+            apply_resolved_project(package, resolve_project(config, package))
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        except (TypeError, ProjectResolutionError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        if not package.project_name:
-            package.project_name = config["chatgpt"]["project_name"]
         package.metadata.setdefault("request_source", "api")
         package.metadata.setdefault("generation_reason", "api")
 
@@ -72,8 +105,8 @@ def create_app(config_path: str | Path = ROOT / "config.yaml") -> FastAPI:
         queue_id = store.enqueue_run(
             run_uid=package.run_id,
             input_json_path=str(input_path),
-            priority=int(payload.get("priority", queue_cfg.get("default_priority", 100))),
-            max_attempts=int(payload.get("max_attempts", queue_cfg.get("max_job_attempts", 1))),
+            priority=int(request.priority or queue_cfg.get("default_priority", 100)),
+            max_attempts=int(request.max_attempts or queue_cfg.get("max_job_attempts", 1)),
         )
         return {
             "run_id": package.run_id,
@@ -100,6 +133,11 @@ def create_app(config_path: str | Path = ROOT / "config.yaml") -> FastAPI:
             "error_message": run.get("error_message"),
             "consultant_id": run.get("consultant_id"),
             "job_id": run.get("job_id"),
+            "project_id": run.get("project_id"),
+            "project_name": run.get("project_name"),
+            "project_url": run.get("project_url"),
+            "output_format_profile": run.get("output_format_profile"),
+            "project_type": run.get("project_type"),
             "artifacts": _run_artifacts(run),
             "result": result_payload,
         }
@@ -118,6 +156,11 @@ def create_app(config_path: str | Path = ROOT / "config.yaml") -> FastAPI:
             "consultant_id": run.get("consultant_id"),
             "job_id": run.get("job_id"),
             "status": run.get("status"),
+            "project_id": run.get("project_id"),
+            "project_name": run.get("project_name"),
+            "project_url": run.get("project_url"),
+            "output_format_profile": run.get("output_format_profile"),
+            "project_type": run.get("project_type"),
             "resume_text": run.get("output_text"),
             "error": run.get("error_message"),
             "artifacts": _run_artifacts(run),

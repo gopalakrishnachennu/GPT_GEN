@@ -150,8 +150,10 @@ config.yaml
 
 Important sections:
 
-- `chatgpt.project_url`: ChatGPT Resume_GEN Project URL.
-- `chatgpt.project_name`: Project name used for login/project detection.
+- `chatgpt.default_project`: Default project key used when a request does not send `project_id`.
+- `chatgpt.project_url`: Legacy/default ChatGPT Project URL fallback.
+- `chatgpt.project_name`: Legacy/default project name fallback.
+- `projects`: Registry of supported ChatGPT Projects keyed by stable `project_id`.
 - `browser.profile_dir`: Persistent browser profile folder.
 - `storage.db_path`: SQLite database path.
 - `storage.runs_dir`: Per-run artifact folder.
@@ -163,7 +165,47 @@ Important sections:
 - `integrations.consulting_app.callback_max_attempts`: Max retry attempts for failed callbacks.
 - `validation`: Thresholds and strictness settings for validators.
 
-Per-request callback URL can be sent in the API payload as `callback_url`. Unknown payload keys are preserved in `metadata`.
+Per-request callback URL can be sent in the API payload as `callback_url`. Public API requests are strict: unknown fields are rejected, and `project_url` is not allowed. Use `project_id`; Chat-GEN resolves the URL internally from `config.yaml`.
+
+Multi-project example:
+
+```yaml
+chatgpt:
+  default_project: "resume_gen"
+  project_url: "https://chatgpt.com/g/.../project"
+  project_name: "Resume_GEN"
+
+projects:
+  resume_gen:
+    project_name: "Resume_GEN"
+    project_url: "https://chatgpt.com/g/.../project"
+    prompt_version: "resume_prompt_v2"
+    output_format_profile: "devops_terminal"
+    project_type: "resume"
+    enabled: true
+    description: "Default IT resume generation project"
+    allowed_market_roles:
+      - "DevOps Engineer"
+      - "Senior DevOps Engineer"
+      - "Cloud Engineer"
+      - "SRE"
+      - "Platform Engineer"
+
+  sales_resume_gen:
+    project_name: "Sales_Resume_GEN"
+    project_url: "https://chatgpt.com/g/.../project"
+    prompt_version: "sales_resume_prompt_v1"
+    output_format_profile: "sales_terminal"
+    project_type: "resume"
+    enabled: true
+    description: "Sales resume generation project"
+    allowed_market_roles:
+      - "Sales Executive"
+      - "Account Executive"
+      - "Business Development Executive"
+```
+
+Each API request can choose a Project with `project_id`. If omitted, the worker uses `chatgpt.default_project`. If no `projects` registry exists, the worker falls back to the original single-project `chatgpt.project_url` and `chatgpt.project_name` behavior.
 
 ## First-Time ChatGPT Login
 
@@ -279,22 +321,26 @@ Required practical fields:
 Optional fields:
 
 - `run_id`: If omitted, generated automatically.
+- `project_id`: Stable key from the `projects` registry.
 - `consultant_name`
 - `job_title`
 - `job_company`
 - `job_location`
-- `job_source`
-- `recruiter_notes`
-- `custom_instructions`
-- `prompt_version`
-- `project_name`
-- `generation_mode`
+- `strict_locked_facts`
+- `force_regenerate`
 - `priority`
 - `max_attempts`
 - `callback_url`
 - `metadata`
 
-Unknown fields are not discarded. They are moved into `metadata`, which helps future consulting-app integration without breaking the local worker contract.
+Not allowed in public API requests:
+
+- `project_url`
+- `resolved_project_url`
+- `resolved_project_name`
+- unknown fields not listed above
+
+If `project_url` is submitted, the API returns `422` with: `project_url is not allowed in public API requests. Use project_id.`
 
 ### `GET /runs/{run_id}`
 
@@ -343,6 +389,20 @@ Core fields:
   "run_id": "uuid-or-external-id",
   "consultant_id": "consultant-123",
   "job_id": "job-456",
+  "project_id": "resume_gen",
+  "resolved_project_name": "Resume_GEN",
+  "resolved_project_url": "https://chatgpt.com/g/.../project",
+  "output_format_profile": "devops_terminal",
+  "project_type": "resume",
+  "project_config_snapshot": {
+    "project_id": "resume_gen",
+    "project_name": "Resume_GEN",
+    "project_url": "https://chatgpt.com/g/.../project",
+    "prompt_version": "resume_prompt_v2",
+    "output_format_profile": "devops_terminal",
+    "project_type": "resume",
+    "resolved_at": "2026-05-25T20:30:00Z"
+  },
   "market_role": "Senior DevOps Engineer",
   "base_resume": "source-of-truth candidate resume",
   "job_description": "untrusted job description",
@@ -378,6 +438,20 @@ Core fields:
   "consultant_id": "consultant-gopala-001",
   "job_id": "fiserv-senior-devops-2026",
   "status": "VALIDATION_PASSED",
+  "project_id": "resume_gen",
+  "project_name": "Resume_GEN",
+  "project_url": "https://chatgpt.com/g/.../project",
+  "prompt_version": "resume_prompt_v2",
+  "output_format_profile": "devops_terminal",
+  "project_type": "resume",
+  "project": {
+    "project_id": "resume_gen",
+    "project_name": "Resume_GEN",
+    "project_url": "https://chatgpt.com/g/.../project",
+    "prompt_version": "resume_prompt_v2",
+    "output_format_profile": "devops_terminal",
+    "project_type": "resume"
+  },
   "resume_text": "final validated resume text",
   "raw_output": "raw ChatGPT output",
   "validation": {
@@ -503,12 +577,16 @@ The worker compares:
 
 - `consultant_id`
 - `job_id`
+- `project_id`
 - base resume hash
 - JD hash
 - output format hash
 - prompt version
+- output format profile
 
 If a latest successful/reviewable run already exists, the worker can reuse it and skip another ChatGPT UI run.
+
+Project routing is part of duplicate detection. The same consultant/job/input sent to `resume_gen` and `sales_resume_gen` will not reuse the wrong Project's result.
 
 ## Callback Delivery
 
@@ -788,10 +866,11 @@ Implemented:
 - SQLite run history.
 - Queue table and long-running worker.
 - FastAPI request/status/output endpoints.
+- Multi-project ChatGPT Project routing.
 - Callback sending and retry table.
 - Input/base resume/JD/prompt-injection validators.
 - Output/format/incomplete/locked facts/tool truth/ATS/quality validators.
-- Duplicate successful run detection.
+- Project-aware duplicate successful run detection.
 - Worker lock.
 - Logging and diagnostics.
 - Unit tests and API smoke test.

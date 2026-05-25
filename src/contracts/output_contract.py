@@ -35,6 +35,13 @@ class ResumeGenerationOutput:
     consultant_id: str
     job_id: str
     status: str
+    project_id: str | None = None
+    project_name: str | None = None
+    project_url: str | None = None
+    prompt_version: str | None = None
+    output_format_profile: str | None = None
+    project_type: str | None = None
+    project: dict[str, Any] = field(default_factory=dict)
     resume_text: str | None = None
     raw_output: str | None = None
     validation: ValidationSummary = field(default_factory=ValidationSummary)
@@ -46,6 +53,15 @@ class ResumeGenerationOutput:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["validation"] = self.validation.to_dict()
+        if not data["project"] and self.project_id:
+            data["project"] = {
+                "project_id": self.project_id,
+                "project_name": self.project_name,
+                "project_url": self.project_url,
+                "prompt_version": self.prompt_version,
+                "output_format_profile": self.output_format_profile,
+                "project_type": self.project_type,
+            }
         return data
 
     def to_json(self) -> str:

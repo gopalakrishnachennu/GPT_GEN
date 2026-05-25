@@ -25,10 +25,18 @@ class ResumeGenerationInput:
     base_resume: str
     job_description: str
     output_format: str
+    project_id: str | None = None
+    project_url: str | None = None
+    resolved_project_name: str | None = None
+    resolved_project_url: str | None = None
+    output_format_profile: str | None = None
+    project_type: str | None = None
+    project_config_snapshot: dict[str, Any] = field(default_factory=dict)
     prompt_version: str = "resume_prompt_v2"
     project_name: str = "Resume_GEN"
     generation_mode: str = "chatgpt_project_ui"
     strict_locked_facts: bool = True
+    force_regenerate: bool = False
     consultant_name: str | None = None
     job_title: str | None = None
     job_company: str | None = None
@@ -80,6 +88,10 @@ class ResumeGenerationInput:
             base_resume=base_resume,
             job_description=job_description,
             output_format=output_format,
+            project_id=None,
+            project_url=None,
+            resolved_project_name=None,
+            resolved_project_url=None,
             prompt_version=prompt_version,
             project_name=project_name,
             generation_mode="local_files",

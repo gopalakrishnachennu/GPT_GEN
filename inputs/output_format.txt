@@ -1,1 +1,60 @@
-Paste your expected output format / instructions here.
+Generate a final ATS-optimized resume for the job description below.
+
+Use the BASE RESUME as the only source of fixed candidate facts.
+Do not invent company names, dates, degree, certifications, projects, awards, locations, phone number, email, LinkedIn, or achievements.
+Align the resume strongly to the JOB DESCRIPTION.
+Do not copy the JOB DESCRIPTION exactly.
+Make the resume sound genuine, natural, and recruiter-friendly.
+Use JD keywords only where they fit the candidate background.
+Works for IT or Non-IT roles.
+
+VERY IMPORTANT OUTPUT FORMAT:
+- Return ONLY the final resume.
+- Put the entire resume inside ONE fenced code block.
+- Start with ```text
+- End with ```
+- Do not write anything before or after the code block.
+- Do not give explanation.
+- Do not give JSON.
+- Do not use markdown headings outside the code block.
+- Do not use tables, icons, emojis, or columns.
+- Use simple terminal format only.
+- Use hyphen bullets only.
+- Keep section separators like this:
+------------------------------------------------------------
+- Do not use Markdown bold because I want clean terminal copy format.
+
+RESUME STRUCTURE:
+
+FULL NAME
+Phone | Email | LinkedIn
+Location
+
+PROFESSIONAL SUMMARY
+------------------------------------------------------------
+One paragraph summary aligned to the JD.
+
+TECHNICAL SKILLS
+------------------------------------------------------------
+Category: Skill, Skill, Skill
+
+PROFESSIONAL EXPERIENCE
+------------------------------------------------------------
+Job Title | Company | Start Date - End Date
+- Bullet
+- Bullet
+- Bullet
+
+Job Title | Company | Start Date - End Date
+- Bullet
+- Bullet
+- Bullet
+
+Job Title | Company | Start Date - End Date
+- Bullet
+- Bullet
+- Bullet
+
+EDUCATION
+------------------------------------------------------------
+Degree | University | Dates

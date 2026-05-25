@@ -12,6 +12,9 @@ browser:
   retry_delay_seconds: 8
   screenshot_on_error: true
   capture_method: "copy_button"
+  min_output_chars: 200
+  paste_min_ratio: 0.92
+  stable_checks: 3
   locale: "en-US"
   timezone: "America/Chicago"
 
@@ -23,12 +26,22 @@ inputs:
 storage:
   db_path: "data/chatgen.db"
 
+logging:
+  level: "INFO"
+  file_level: "DEBUG"
+  dir: "output/logs"
+  console: true
+  file: true
+  per_run_file: true
+  max_bytes: 5242880
+  backup_count: 5
+
 prompt:
-  separator: "\n\n---\n\n"
+  separator: "\n\n"
   sections:
-    - label: "JOB DESCRIPTION"
-      file: "inputs/jd.txt"
-    - label: "BASE RESUME"
-      file: "inputs/base_resume.txt"
     - label: "OUTPUT FORMAT"
       file: "inputs/output_format.txt"
+    - label: "BASE RESUME"
+      file: "inputs/base_resume.txt"
+    - label: "JOB DESCRIPTION"
+      file: "inputs/jd.txt"

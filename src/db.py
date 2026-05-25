@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from src.logging_setup import get_logger, log_debug_step, log_step
+
+logger = get_logger("db")
 
 
 def utc_now() -> datetime:
@@ -44,6 +48,7 @@ class RunStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        log_step(logger, "DB", "Database ready", path=str(self.db_path))
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -141,7 +146,17 @@ class RunStore:
                     metrics_json,
                 ),
             )
-            return int(cursor.lastrowid)
+            run_id = int(cursor.lastrowid)
+            log_step(
+                logger,
+                "DB",
+                "Run record created",
+                run_id=run_id,
+                status=record.status,
+                jd_chars=self._char_count(record.jd_text),
+                resume_chars=self._char_count(record.base_resume_text),
+            )
+            return run_id
 
     def update_run(self, run_id: int, **fields: Any) -> None:
         if not fields:
@@ -155,6 +170,8 @@ class RunStore:
 
         with self._connect() as conn:
             conn.execute(f"UPDATE runs SET {columns} WHERE id = ?", values)
+
+        log_debug_step(logger, "DB", "Run record updated", run_id=run_id, fields=list(fields.keys()))
 
     def get_run(self, run_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:

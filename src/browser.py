@@ -8,7 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import BrowserContext, Page, Playwright
+from playwright.sync_api import BrowserContext, Locator, Page, Playwright
+
+from src.logging_setup import get_logger, log_debug_step, log_step
+
+logger = get_logger("browser")
 
 STEALTH_INIT_SCRIPT = """
 (() => {
@@ -90,6 +94,14 @@ def launch_context(playwright: Playwright, browser_cfg: dict[str, Any]) -> Brows
         origin="https://chatgpt.com",
     )
 
+    log_step(
+        logger,
+        "BROWSER",
+        "Browser context launched",
+        headed=browser_cfg.get("headed", True),
+        channel=browser_cfg.get("channel", "chromium"),
+        profile=str(profile_dir),
+    )
     return context
 
 
@@ -109,14 +121,65 @@ def read_clipboard(page: Page) -> str:
     )
 
 
-def paste_text(page: Page, text: str) -> None:
-    """Paste via clipboard + keyboard — works for contenteditable composers."""
+def write_clipboard(page: Page, text: str) -> None:
     page.evaluate(
         """async (value) => {
           await navigator.clipboard.writeText(value);
         }""",
         text,
     )
+
+
+def clear_clipboard(page: Page) -> None:
+    write_clipboard(page, "")
+
+
+def read_composer_text(composer: Locator) -> str:
+    return composer.evaluate(
+        """(el) => {
+          if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+            return el.value || '';
+          }
+          return el.innerText || el.textContent || '';
+        }"""
+    ).strip()
+
+
+def verify_paste(composer: Locator, expected_text: str, min_ratio: float = 0.92) -> None:
+    actual = read_composer_text(composer)
+    expected_len = len(expected_text.strip())
+    actual_len = len(actual.strip())
+
+    if expected_len == 0:
+        raise ValueError("Expected prompt text is empty.")
+
+    ratio = actual_len / expected_len
+    if ratio < min_ratio:
+        raise RuntimeError(
+            "Paste verification failed: "
+            f"expected ~{expected_len} chars, got {actual_len} ({ratio:.0%})."
+        )
+
+    expected_start = expected_text.strip()[:80]
+    if expected_start and expected_start not in actual:
+        raise RuntimeError(
+            "Paste verification failed: composer text does not start with expected prompt."
+        )
+
+    log_step(
+        logger,
+        "PASTE",
+        "Paste verified",
+        expected_chars=expected_len,
+        actual_chars=actual_len,
+        ratio=f"{ratio:.0%}",
+    )
+
+
+def paste_text(page: Page, text: str) -> None:
+    """Paste via clipboard + keyboard — works for contenteditable composers."""
+    log_debug_step(logger, "PASTE", "Writing prompt to clipboard", chars=len(text))
+    write_clipboard(page, text)
     human_pause(80, 180)
 
     modifier = "Meta" if platform.system() == "Darwin" else "Control"

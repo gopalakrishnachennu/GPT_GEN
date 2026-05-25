@@ -153,6 +153,10 @@ class RunManager:
         final_output: str,
         metrics: dict[str, Any],
         validation: ValidationSummary | None = None,
+        status: str = RunStatus.VALIDATION_PASSED.value,
+        failure_type: str | None = None,
+        error: str | None = None,
+        output_validation_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         validation = validation or ValidationSummary(input_passed=True)
         paths = run_package.paths
@@ -163,17 +167,21 @@ class RunManager:
         self.files.write_text(paths.final_output_txt, final_output)
         report = {
             "run_id": run_package.input.run_id,
-            "status": RunStatus.VALIDATION_PASSED.value,
+            "status": status,
+            "failure_type": failure_type,
+            "error": error,
             "input_validation": run_package.validation.to_dict(),
-            "output_validation": validation.to_dict(),
+            "output_validation": output_validation_report or validation.to_dict(),
         }
         self.files.write_json(paths.validation_report_json, report)
         metadata = self.build_metadata(
             package=run_package.input,
-            status=RunStatus.VALIDATION_PASSED.value,
+            status=status,
             hashes=hashes,
             artifacts=paths.as_artifacts(),
             metrics=metrics,
+            failure_type=failure_type,
+            error=error,
         )
         self.files.write_json(paths.metadata_json, metadata)
         return {"hashes": hashes, "metadata": metadata, "validation_report": report}

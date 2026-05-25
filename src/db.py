@@ -50,6 +50,10 @@ class RunRecord:
     output_format_hash: str | None = None
     prompt_hash: str | None = None
     output_hash: str | None = None
+    resume_version: int = 1
+    is_latest: bool = True
+    previous_run_uid: str | None = None
+    generation_reason: str = "new"
     started_at: str | None = None
     completed_at: str | None = None
     duration_seconds: float | None = None
@@ -107,6 +111,10 @@ class RunStore:
                     output_format_hash TEXT,
                     prompt_hash TEXT,
                     output_hash TEXT,
+                    resume_version INTEGER DEFAULT 1,
+                    is_latest INTEGER DEFAULT 1,
+                    previous_run_uid TEXT,
+                    generation_reason TEXT DEFAULT 'new',
                     jd_word_count INTEGER,
                     resume_word_count INTEGER,
                     output_word_count INTEGER,
@@ -174,6 +182,10 @@ class RunStore:
             "output_format_hash": "TEXT",
             "prompt_hash": "TEXT",
             "output_hash": "TEXT",
+            "resume_version": "INTEGER DEFAULT 1",
+            "is_latest": "INTEGER DEFAULT 1",
+            "previous_run_uid": "TEXT",
+            "generation_reason": "TEXT DEFAULT 'new'",
         }
         for column, column_type in additions.items():
             if column not in existing:
@@ -203,10 +215,11 @@ class RunStore:
                     output_format_text, prompt_text, output_text, status,
                     failure_type, error_message, chat_url, chat_title,
                     base_resume_hash, jd_hash, output_format_hash, prompt_hash, output_hash,
+                    resume_version, is_latest, previous_run_uid, generation_reason,
                     jd_word_count, resume_word_count, output_word_count,
                     jd_char_count, resume_char_count, output_char_count,
                     metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.run_uid,
@@ -240,6 +253,10 @@ class RunStore:
                     record.output_format_hash,
                     record.prompt_hash,
                     record.output_hash,
+                    record.resume_version,
+                    1 if record.is_latest else 0,
+                    record.previous_run_uid,
+                    record.generation_reason,
                     self._word_count(record.jd_text),
                     self._word_count(record.base_resume_text),
                     self._word_count(record.output_text or ""),
@@ -295,7 +312,8 @@ class RunStore:
             rows = conn.execute(
                 """
                 SELECT id, run_uid, created_at, run_date, status, failure_type,
-                       consultant_id, job_id, chat_title, duration_seconds,
+                       consultant_id, job_id, resume_version, is_latest,
+                       generation_reason, chat_title, duration_seconds,
                        output_word_count
                 FROM runs
                 ORDER BY id DESC
@@ -304,6 +322,68 @@ class RunStore:
                 (limit,),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def find_duplicate_success(
+        self,
+        *,
+        consultant_id: str,
+        job_id: str,
+        base_resume_hash: str,
+        jd_hash: str,
+        output_format_hash: str,
+        prompt_version: str,
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM runs
+                WHERE consultant_id = ?
+                  AND job_id = ?
+                  AND base_resume_hash = ?
+                  AND jd_hash = ?
+                  AND output_format_hash = ?
+                  AND prompt_version = ?
+                  AND status IN ('VALIDATION_PASSED', 'NEEDS_REVIEW')
+                  AND is_latest = 1
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (
+                    consultant_id,
+                    job_id,
+                    base_resume_hash,
+                    jd_hash,
+                    output_format_hash,
+                    prompt_version,
+                ),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def next_resume_version(self, consultant_id: str, job_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(resume_version) AS max_version
+                FROM runs
+                WHERE consultant_id = ? AND job_id = ?
+                """,
+                (consultant_id, job_id),
+            ).fetchone()
+            return int(row["max_version"] or 0) + 1
+
+    def mark_previous_not_latest(self, consultant_id: str, job_id: str, current_run_uid: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE runs
+                SET is_latest = 0
+                WHERE consultant_id = ?
+                  AND job_id = ?
+                  AND run_uid != ?
+                """,
+                (consultant_id, job_id, current_run_uid),
+            )
 
     def add_artifact(self, run_uid: str, artifact_type: str, file_path: str) -> None:
         with self._connect() as conn:

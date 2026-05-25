@@ -29,6 +29,10 @@ storage:
   db_path: "data/chatgen.db"
   runs_dir: "runs"
   runtime_dir: ".runtime"
+  lock_stale_after_seconds: 3600
+
+duplicates:
+  reuse_existing_success: true
 
 limits:
   min_base_resume_chars: 300
@@ -38,6 +42,21 @@ limits:
   max_jd_chars: 30000
   max_output_format_chars: 20000
   max_prompt_chars: 90000
+
+validation:
+  min_final_output_chars: 1000
+  max_final_output_chars: 12000
+  require_fenced_code_block: false
+  require_ats_before_pass: true
+  strict_contact_facts: true
+  strict_experience_facts: true
+  strict_education_facts: true
+  strict_certifications: true
+  strict_tool_facts: false
+  min_ats_score: 75
+  needs_review_ats_score: 65
+  min_bullet_count: 6
+  min_separator_count: 3
 
 logging:
   level: "INFO"

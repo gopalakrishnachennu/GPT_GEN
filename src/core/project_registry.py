@@ -111,7 +111,8 @@ def resolve_project_by_id(
                 FailureType.PROJECT_CONFIG_MISSING.value,
             )
         allowed_roles = project_cfg.get("allowed_market_roles") or []
-        if allowed_roles and market_role and market_role not in allowed_roles:
+        normalized_allowed_roles = {_normalize_role(role) for role in allowed_roles}
+        if allowed_roles and market_role and _normalize_role(market_role) not in normalized_allowed_roles:
             message = f"market_role '{market_role}' is not allowed for project_id '{resolved_id}'."
             if strict_market_role:
                 raise ProjectResolutionError(message, FailureType.MARKET_ROLE_NOT_ALLOWED.value)
@@ -209,3 +210,7 @@ def _validate_project_url(url: str) -> None:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_role(value: str) -> str:
+    return " ".join(value.strip().lower().split())

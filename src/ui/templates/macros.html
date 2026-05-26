@@ -1,0 +1,10 @@
+{% macro status_badge(status) -%}
+  {% set value = status or "UNKNOWN" %}
+  {% if value in ["VALIDATION_PASSED", "DONE", "DELIVERED"] %}
+    <span class="status ok">{{ value }}</span>
+  {% elif value in ["NEEDS_REVIEW", "QUEUED", "RUNNING", "RETRYING", "PROMPT_READY"] %}
+    <span class="status warn">{{ value }}</span>
+  {% else %}
+    <span class="status fail">{{ value }}</span>
+  {% endif %}
+{%- endmacro %}

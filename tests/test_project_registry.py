@@ -92,6 +92,10 @@ class ProjectRegistryTests(unittest.TestCase):
         with self.assertRaises(ProjectResolutionError):
             resolve_project(CONFIG, _package("sales_resume_gen", market_role="DevOps Engineer"))
 
+    def test_market_role_matching_is_case_insensitive(self) -> None:
+        resolved = resolve_project(CONFIG, _package("resume_gen", market_role="Devops Engineer"))
+        self.assertEqual(resolved.project_id, "resume_gen")
+
     def test_rejects_invalid_project_url(self) -> None:
         config = {
             "chatgpt": {"default_project": "bad"},

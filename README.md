@@ -36,6 +36,7 @@ Major entry points:
 - `src/contracts/input_contract.py`: Structured request accepted by the worker.
 - `src/contracts/output_contract.py`: Structured result returned or stored after a run.
 - `src/integrations/consulting_app.py`: Callback delivery helper.
+- `src/ui/routes.py`: Internal Jinja UI for dashboard, create-run, queue, projects, run detail, and output pages.
 
 Supporting validators:
 
@@ -79,6 +80,10 @@ Chat-GEN/
     contracts/
     core/
     integrations/
+    ui/
+      routes.py
+      templates/
+      static/
     validators/
 
   tests/
@@ -230,13 +235,29 @@ browser:
   login_setup_wait_seconds: 600
 ```
 
-## Run The API
+## Run The API And UI
 
-Start the API:
+Start the API and internal UI:
 
 ```bash
 python3 -m uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
+
+Open the UI:
+
+```bash
+open http://127.0.0.1:8000/ui/dashboard
+```
+
+Current UI pages:
+
+- `/ui/dashboard`: health-style overview, recent runs, queue summary.
+- `/ui/runs/new`: create a resume-generation request from a browser form.
+- `/ui/runs`: list stored runs.
+- `/ui/runs/{run_id}`: view run details, prompt, input, and validation report.
+- `/ui/runs/{run_id}/output`: view raw output, final output, and result JSON.
+- `/ui/queue`: inspect queue items and attempts.
+- `/ui/projects`: read-only ChatGPT Project registry.
 
 Health check:
 
@@ -866,6 +887,7 @@ Implemented:
 - SQLite run history.
 - Queue table and long-running worker.
 - FastAPI request/status/output endpoints.
+- Internal FastAPI/Jinja UI for dashboard, create run, run detail, queue, projects, and output viewing.
 - Multi-project ChatGPT Project routing.
 - Callback sending and retry table.
 - Input/base resume/JD/prompt-injection validators.

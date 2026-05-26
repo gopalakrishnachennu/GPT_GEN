@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ from src.contracts.input_contract import ResumeGenerationInput
 from src.core.project_registry import ProjectResolutionError, apply_resolved_project, resolve_project
 from src.db import RunStore
 from src.prompt_builder import load_config
+from src.ui.routes import UI_ROOT, create_ui_router
 
 
 class GenerateResumeRequest(BaseModel):
@@ -73,6 +75,8 @@ def create_app(config_path: str | Path = ROOT / "config.yaml") -> FastAPI:
     config = load_config(Path(config_path))
     store = _load_store(config)
     app = FastAPI(title="Chat-GEN Local Worker API", version="1.0")
+    app.mount("/ui/static", StaticFiles(directory=str(UI_ROOT / "static")), name="ui-static")
+    app.include_router(create_ui_router(config, store, ROOT))
 
     @app.get("/health")
     def health() -> dict[str, Any]:

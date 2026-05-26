@@ -61,8 +61,14 @@ class ChatGPTRunner:
     POLL_INTERVAL_SECONDS = 0.4
 
     ASSISTANT_SELECTOR = '[data-message-author-role="assistant"]'
-    STOP_SELECTOR = 'button[data-testid="stop-button"], button[aria-label*="Stop"]'
+    STOP_SELECTOR = (
+        '#composer-submit-button[data-testid="stop-button"], '
+        '#composer-submit-button[aria-label="Stop answering"], '
+        'button[data-testid="stop-button"], '
+        'button[aria-label*="Stop"]'
+    )
     SEND_SELECTOR = (
+        '#composer-submit-button:not([data-testid="stop-button"]):not([aria-label="Stop answering"]), '
         'button[data-testid="send-button"], '
         'button[aria-label*="Send prompt"], '
         'button[aria-label*="Send"]'
@@ -94,6 +100,7 @@ class ChatGPTRunner:
     )
 
     CLIPBOARD_SENTINEL = "__CHATGEN_CLIPBOARD_EMPTY__"
+    READING_DOCUMENTS_RE = re.compile(r"reading documents", re.I)
 
     def __init__(
         self,
@@ -290,8 +297,8 @@ class ChatGPTRunner:
             human_pause(150, 350)
             composer.click()
             human_pause(120, 280)
-            paste_text(page, prompt_text)
-            verify_paste(composer, prompt_text, min_ratio=self.config.paste_min_ratio)
+            paste_text(page, prompt_text, composer=composer)
+            verify_paste(composer, prompt_text, min_ratio=self.config.paste_min_ratio, page=page)
 
         self._check_error_banners(page)
 
@@ -299,6 +306,7 @@ class ChatGPTRunner:
             self._click_send(page)
 
         with step_timer(logger, "WAIT", "Wait for ChatGPT response"):
+            self._wait_for_generation_to_start(page, assistant_count_before)
             self._wait_for_new_response(page)
             self._wait_for_copy_button(page)
 
@@ -461,67 +469,103 @@ class ChatGPTRunner:
         raise RuntimeError("Could not find ChatGPT prompt input on project page.")
 
     def _click_send(self, page: Page) -> None:
-        human_pause(300, 700)
+        self._wait_until_send_ready(page)
+        human_pause(200, 400)
 
-        send = page.locator(self.SEND_SELECTOR).last
-        if send.count() > 0:
+        for selector in (
+            '#composer-submit-button:not([data-testid="stop-button"]):not([aria-label="Stop answering"])',
+            'button[data-testid="send-button"]',
+            'button[aria-label*="Send prompt"]',
+            'button[aria-label*="Send"]',
+        ):
+            send = page.locator(selector).last
+            if send.count() == 0:
+                continue
             try:
                 if send.is_visible() and send.is_enabled():
                     send.click()
-                    human_pause(300, 600)
-                    if self._generation_started(page):
-                        log_step(logger, "SEND", "Prompt sent via send button")
-                        return
+                    log_step(logger, "SEND", "Clicked ChatGPT submit button", selector=selector)
+                    human_pause(300, 700)
+                    return
             except Exception:
-                pass
+                continue
 
         page.keyboard.press("Enter")
         human_pause(400, 800)
-        if self._generation_started(page):
-            log_step(logger, "SEND", "Prompt sent via Enter key")
-            return
+        log_step(logger, "SEND", "Pressed Enter as send fallback")
 
-        raise RuntimeError("Could not send prompt — send button disabled or not found.")
+    def _wait_until_send_ready(self, page: Page) -> None:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self._visible_stop_button(page):
+                raise RuntimeError("Cannot send while ChatGPT is already generating.")
+            send = page.locator(self.SEND_SELECTOR).last
+            if send.count() > 0:
+                try:
+                    if send.is_visible() and send.is_enabled():
+                        log_step(logger, "UI_STATE", "READY_TO_SEND")
+                        return
+                except Exception:
+                    pass
+            self._check_error_banners(page)
+            human_pause(250, 500)
+        raise RuntimeError("Send button did not become ready.")
 
-    def _generation_started(self, page: Page) -> bool:
+    def _wait_for_generation_to_start(self, page: Page, assistant_count_before: int) -> None:
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            if self._visible_stop_button(page):
+                log_step(logger, "UI_STATE", "GENERATION_RUNNING")
+                return
+            if self._reading_documents_visible(page):
+                log_step(logger, "UI_STATE", "READING_DOCUMENTS")
+                return
+            if page.locator(self.ASSISTANT_SELECTOR).count() > assistant_count_before:
+                log_step(logger, "UI_STATE", "ASSISTANT_STARTED")
+                return
+            self._check_error_banners(page)
+            human_pause(300, 600)
+        raise RuntimeError("Prompt was submitted, but ChatGPT generation did not start.")
+
+    def _visible_stop_button(self, page: Page) -> bool:
         stop = page.locator(self.STOP_SELECTOR).first
-        if stop.count() > 0:
-            try:
-                if stop.is_visible():
-                    return True
-            except Exception:
-                pass
-
-        user_messages = page.locator('[data-message-author-role="user"]')
-        if user_messages.count() == 0:
+        if stop.count() == 0:
+            return False
+        try:
+            return stop.is_visible()
+        except Exception:
             return False
 
+    def _reading_documents_visible(self, page: Page) -> bool:
         try:
-            last_user_text = user_messages.last.inner_text().strip()
-            return bool(last_user_text)
+            return page.get_by_text(self.READING_DOCUMENTS_RE).count() > 0
         except Exception:
-            return user_messages.count() > 0
+            return False
 
     def _wait_for_new_response(self, page: Page) -> None:
         timeout_seconds = self.config.timeout_ms / 1000
         deadline = time.time() + timeout_seconds
         saw_assistant = False
         last_progress_log = 0.0
+        stop_was_visible = False
+        stop_clear_since: float | None = None
 
         while time.time() < deadline:
-            stop = page.locator(self.STOP_SELECTOR).first
-            if stop.count() > 0:
-                try:
-                    if stop.is_visible():
-                        saw_assistant = True
-                        now = time.time()
-                        if now - last_progress_log >= 15:
-                            log_debug_step(logger, "WAIT", "ChatGPT still generating")
-                            last_progress_log = now
-                        human_pause(400, 800)
-                        continue
-                except Exception:
-                    pass
+            if self._visible_stop_button(page) or self._reading_documents_visible(page):
+                stop_was_visible = True
+                stop_clear_since = None
+                now = time.time()
+                if now - last_progress_log >= 15:
+                    log_debug_step(logger, "WAIT", "ChatGPT still generating or reading documents")
+                    last_progress_log = now
+                human_pause(400, 800)
+                continue
+
+            if stop_was_visible and stop_clear_since is None:
+                stop_clear_since = time.time()
+                log_step(logger, "UI_STATE", "GENERATION_STOP_BUTTON_CLEARED")
+                human_pause(700, 1200)
+                continue
 
             assistant = page.locator(self.ASSISTANT_SELECTOR).last
             if assistant.count() > 0:
@@ -536,6 +580,7 @@ class ChatGPTRunner:
                             chars=len(text),
                             min_required=self.config.min_output_chars,
                         )
+                        log_step(logger, "UI_STATE", "GENERATION_DONE")
                         return
                     log_debug_step(
                         logger,
@@ -563,11 +608,14 @@ class ChatGPTRunner:
         return len(set(samples)) == 1
 
     def _wait_for_copy_button(self, page: Page) -> None:
-        deadline = time.time() + 30
+        deadline = time.time() + 60
         while time.time() < deadline:
+            if self._visible_stop_button(page) or self._reading_documents_visible(page):
+                human_pause(400, 700)
+                continue
             button = self._copy_button_for_latest_assistant(page)
             if button is not None:
-                log_step(logger, "CAPTURE", "Copy button ready on latest assistant message")
+                log_step(logger, "UI_STATE", "COPY_READY")
                 return
             human_pause(300, 500)
         raise RuntimeError("Copy button did not appear on latest assistant message.")

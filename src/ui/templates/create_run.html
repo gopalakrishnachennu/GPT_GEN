@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Create Run - Chat-GEN{% endblock %}
+{% block content %}
+<h1>Create New Run</h1>
+<p class="muted">Create a queue item without using curl. Use project_id only; project URLs are resolved internally.</p>
+
+{% if error %}
+<div class="error">{{ error }}</div>
+{% endif %}
+
+<form method="post" action="/ui/runs/new">
+  <section class="grid">
+    <div class="panel">
+      <h2>Routing</h2>
+      <label for="project_id">ChatGPT Project</label>
+      <select id="project_id" name="project_id">
+        {% for project in projects %}
+        <option value="{{ project.project_id }}">{{ project.project_id }} - {{ project.project_name }}</option>
+        {% endfor %}
+      </select>
+
+      <label for="market_role">Market Role</label>
+      <select id="market_role" name="market_role" required>
+        <option value="">Select market role</option>
+        {% for role in market_roles %}
+        <option value="{{ role }}">{{ role }}</option>
+        {% endfor %}
+      </select>
+      <p class="muted">Choose an allowed role for the selected project.</p>
+
+      <label><input type="checkbox" name="strict_locked_facts" checked> Strict locked facts</label>
+      <label><input type="checkbox" name="force_regenerate"> Force regenerate</label>
+
+      <label for="priority">Queue Priority</label>
+      <input id="priority" name="priority" type="number" value="100">
+    </div>
+
+    <div class="panel">
+      <h2>Consultant And Job</h2>
+      <label for="consultant_id">Consultant ID</label>
+      <input id="consultant_id" name="consultant_id" required>
+
+      <label for="consultant_name">Consultant Name</label>
+      <input id="consultant_name" name="consultant_name">
+
+      <label for="job_id">Job ID</label>
+      <input id="job_id" name="job_id" required>
+
+      <label for="job_title">Job Title</label>
+      <input id="job_title" name="job_title">
+
+      <label for="job_company">Job Company</label>
+      <input id="job_company" name="job_company">
+
+      <label for="job_location">Job Location</label>
+      <input id="job_location" name="job_location">
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Inputs</h2>
+    <label for="base_resume">Base Resume</label>
+    <textarea id="base_resume" name="base_resume" required>{{ defaults.base_resume }}</textarea>
+
+    <label for="job_description">Job Description</label>
+    <textarea id="job_description" name="job_description" required>{{ defaults.job_description }}</textarea>
+
+    <label for="output_format">Output Format</label>
+    <textarea id="output_format" name="output_format" required>{{ defaults.output_format }}</textarea>
+  </section>
+
+  <p><button type="submit">Submit To Queue</button></p>
+</form>
+{% endblock %}

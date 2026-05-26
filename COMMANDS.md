@@ -70,6 +70,33 @@ curl http://127.0.0.1:8000/callbacks
 # List callback delivery attempts and retry status.
 ```
 
+## 3A. Open Internal Worker UI
+
+```bash
+open http://127.0.0.1:8000/ui/dashboard
+# Open the internal Chat-GEN dashboard in the default macOS browser.
+```
+
+```bash
+open http://127.0.0.1:8000/ui/runs/new
+# Open the Create Run form to submit a resume request without curl.
+```
+
+```bash
+open http://127.0.0.1:8000/ui/runs
+# Open the runs list page.
+```
+
+```bash
+open http://127.0.0.1:8000/ui/queue
+# Open the queue status page.
+```
+
+```bash
+open http://127.0.0.1:8000/ui/projects
+# Open the read-only ChatGPT project registry page.
+```
+
 ## 4. Submit Resume Request Through API
 
 ```bash
@@ -306,12 +333,17 @@ python3 run.py --login
 
 ```bash
 python3 -m uvicorn src.api:app --host 127.0.0.1 --port 8000
-# Start the API server in one terminal.
+# Start the API and internal UI server in one terminal.
 ```
 
 ```bash
 python3 worker.py
 # Start the queue worker in another terminal.
+```
+
+```bash
+open http://127.0.0.1:8000/ui/dashboard
+# Use the browser UI to create runs, inspect progress, and view outputs.
 ```
 
 ```bash

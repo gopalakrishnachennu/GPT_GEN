@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% from "macros.html" import status_badge %}
+{% block title %}Run Detail - Chat-GEN{% endblock %}
+{% block content %}
+<h1>Run Detail</h1>
+<div class="tabs">
+  <a class="button secondary" href="/ui/runs/{{ run_id }}">Overview</a>
+  <a class="button secondary" href="/ui/runs/{{ run_id }}/output">Output</a>
+  <a class="button secondary" href="/ui/runs/{{ run_id }}/download">Download</a>
+</div>
+
+<section class="grid">
+  <div class="panel">
+    <h2>Status</h2>
+    {% include "partials/progress.html" %}
+  </div>
+  <div class="panel">
+    <h2>Project</h2>
+    <p><strong>Project ID:</strong> {{ (run and run.project_id) or (input_payload and input_payload.project_id) or "-" }}</p>
+    <p><strong>Project Name:</strong> {{ (run and run.project_name) or (input_payload and input_payload.resolved_project_name) or "-" }}</p>
+    <p><strong>Prompt Version:</strong> {{ (run and run.prompt_version) or (input_payload and input_payload.prompt_version) or "-" }}</p>
+    <p><strong>Output Profile:</strong> {{ (run and run.output_format_profile) or (input_payload and input_payload.output_format_profile) or "-" }}</p>
+  </div>
+  <div class="panel">
+    <h2>Consultant And Job</h2>
+    <p><strong>Consultant:</strong> {{ (run and run.consultant_id) or (input_payload and input_payload.consultant_id) or "-" }}</p>
+    <p><strong>Job:</strong> {{ (run and run.job_id) or (input_payload and input_payload.job_id) or "-" }}</p>
+    <p><strong>Market Role:</strong> {{ (run and run.market_role) or (input_payload and input_payload.market_role) or "-" }}</p>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Prompt Preview</h2>
+  <button onclick="copyText('prompt')">Copy Prompt</button>
+  <pre id="prompt">{{ prompt_text or "Prompt not built yet." }}</pre>
+</section>
+
+<section class="grid">
+  <div class="panel">
+    <h2>Input JSON</h2>
+    <pre>{{ input_payload | tojson(indent=2) if input_payload else "No input artifact yet." }}</pre>
+  </div>
+  <div class="panel">
+    <h2>Validation Report</h2>
+    <pre>{{ validation_report | tojson(indent=2) if validation_report else "No validation report yet." }}</pre>
+  </div>
+</section>
+{% endblock %}

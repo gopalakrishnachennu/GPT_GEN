@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Projects - Chat-GEN{% endblock %}
+{% block content %}
+<h1>Project Registry</h1>
+<p class="muted">View-only registry from config.yaml. Normal UI requests use project_id only.</p>
+<section class="panel">
+  <table>
+    <tr>
+      <th>Project ID</th>
+      <th>Name</th>
+      <th>Enabled</th>
+      <th>Type</th>
+      <th>Prompt</th>
+      <th>Output Profile</th>
+      <th>Allowed Roles</th>
+    </tr>
+    {% for project in projects %}
+    <tr>
+      <td>{{ project.project_id }}</td>
+      <td>{{ project.project_name }}</td>
+      <td>{{ project.enabled }}</td>
+      <td>{{ project.project_type or "-" }}</td>
+      <td>{{ project.prompt_version or "-" }}</td>
+      <td>{{ project.output_format_profile or "-" }}</td>
+      <td>{{ (project.allowed_market_roles or []) | join(", ") }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7">No projects configured.</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

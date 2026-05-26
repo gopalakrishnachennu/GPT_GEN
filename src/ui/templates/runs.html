@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "macros.html" import status_badge %}
+{% block title %}Runs - Chat-GEN{% endblock %}
+{% block content %}
+<h1>Runs</h1>
+<p><a class="button" href="/ui/runs/new">Create New Run</a></p>
+<section class="panel">
+  <table>
+    <tr>
+      <th>Run ID</th>
+      <th>Project</th>
+      <th>Consultant</th>
+      <th>Job</th>
+      <th>Status</th>
+      <th>Created</th>
+    </tr>
+    {% for run in runs %}
+    <tr>
+      <td><a href="/ui/runs/{{ run.run_uid or run.id }}">{{ run.run_uid or run.id }}</a></td>
+      <td>{{ run.project_id or "-" }}</td>
+      <td>{{ run.consultant_id or "-" }}</td>
+      <td>{{ run.job_id or "-" }}</td>
+      <td>{{ status_badge(run.status) }}</td>
+      <td>{{ run.created_at or run.run_date }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6">No runs found.</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

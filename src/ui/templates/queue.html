@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "macros.html" import status_badge %}
+{% block title %}Queue - Chat-GEN{% endblock %}
+{% block content %}
+<h1>Queue</h1>
+<section class="panel">
+  <table>
+    <tr>
+      <th>ID</th>
+      <th>Run ID</th>
+      <th>Status</th>
+      <th>Priority</th>
+      <th>Attempts</th>
+      <th>Created</th>
+      <th>Started</th>
+      <th>Error</th>
+    </tr>
+    {% for item in items %}
+    <tr>
+      <td>{{ item.id }}</td>
+      <td><a href="/ui/runs/{{ item.run_uid }}">{{ item.run_uid }}</a></td>
+      <td>{{ status_badge(item.status) }}</td>
+      <td>{{ item.priority }}</td>
+      <td>{{ item.attempts }}/{{ item.max_attempts }}</td>
+      <td>{{ item.created_at }}</td>
+      <td>{{ item.started_at or "-" }}</td>
+      <td>{{ item.error_message or "-" }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8">Queue is empty.</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

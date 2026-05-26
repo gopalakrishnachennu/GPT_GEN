@@ -31,6 +31,7 @@ from src.core.worker_lock import WorkerLock, WorkerLockError
 from src.db import RunRecord, RunStore
 from src.integrations.consulting_app import callback_url_from_payload, post_result_callback
 from src.logging_setup import get_logger, log_step, setup_logging
+from src.progress import RunProgress
 from src.prompt_builder import build_prompt, build_prompt_from_package, load_config, validate_inputs
 from src.validators.ats_validator import validate_ats_alignment
 from src.validators.base_resume_validator import validate_base_resume
@@ -68,6 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--force-unlock", action="store_true", help="Remove local worker lock file and exit")
     parser.add_argument("--login", action="store_true", help="Open browser for one-time login only")
     parser.add_argument("--run", action="store_true", help="Run full generation flow")
+    parser.add_argument("--ats-loop", action="store_true", help="Run ATS-gated generation loop until score >= 95")
     parser.add_argument("--input", help="Path to structured input.json")
     parser.add_argument("--dry-run", action="store_true", help="Build prompt and validate inputs only")
     parser.add_argument(
@@ -589,7 +591,7 @@ def main() -> int:
         login_only(config)
         return 0
 
-    if not args.input and not args.queue_run_next and not args.retry:
+    if not args.input and not args.queue_run_next and not args.retry and not args.ats_loop:
         validate_inputs(config)
 
     queue_item = None
@@ -659,6 +661,32 @@ def main() -> int:
                 print(f"- {warning.field}: {warning.message}")
         log_step(logger, "CLI", "Dry run completed")
         return 0 if validation.passed else 1
+
+    if args.ats_loop:
+        from src.core.ats_loop import run_ats_loop
+        result = run_ats_loop(
+            config=config,
+            store=store,
+            input_package=input_package,
+            prompt_text=prompt_text,
+            project_root=ROOT,
+            logging_config=config.get("logging", {}),
+        )
+        print(json.dumps(
+            {
+                "passed": result["passed"],
+                "ats_score": result["ats_score"],
+                "rounds": result["rounds"],
+                "output_path": result.get("output_path"),
+            },
+            indent=2,
+        ))
+        if result["resume"]:
+            print("\n=== FINAL RESUME ===")
+            print(result["resume"][:1200])
+            if len(result["resume"]) > 1200:
+                print("\n... (truncated; full output saved to output_path)")
+        return 0 if result["passed"] else 1
 
     duplicate = None
     if (
@@ -816,11 +844,17 @@ def main() -> int:
         login_wait_seconds=browser_cfg.get("login_wait_seconds", 300),
     )
 
+    progress = RunProgress(
+        run_id=input_package.run_id,
+        project_name=runner_cfg.project_name,
+        prompt_chars=len(prompt_text),
+    )
     runner = ChatGPTRunner(
         runner_cfg,
         store,
         project_root=ROOT,
         logging_config=config.get("logging", {}),
+        progress=progress,
     )
     _ACTIVE_RUNNER = runner
 

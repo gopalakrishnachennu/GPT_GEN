@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 from src.db import RunStore
 from src.integrations.consulting_app import post_json_callback
-from src.logging_setup import get_logger, log_step, setup_logging
+from src.logging_setup import get_logger, log_error_step, log_step, setup_logging
 from src.prompt_builder import load_config
 
 logger = get_logger("worker")
@@ -62,12 +62,20 @@ def retry_due_callbacks(store: RunStore, config: dict, *, max_items: int = 5) ->
     return processed
 
 
-def run_next_queue_item(config_path: Path, log_level: str | None = None) -> int:
+def run_next_queue_item(
+    config_path: Path,
+    log_level: str | None = None,
+    timeout_seconds: int = 1800,
+) -> int:
     command = [sys.executable, str(ROOT / "run.py"), "--config", str(config_path), "--queue-run-next"]
     if log_level:
         command.extend(["--log-level", log_level])
-    completed = subprocess.run(command, cwd=ROOT, check=False)
-    return int(completed.returncode)
+    try:
+        completed = subprocess.run(command, cwd=ROOT, check=False, timeout=timeout_seconds)
+        return int(completed.returncode)
+    except subprocess.TimeoutExpired:
+        log_error_step(logger, "WORKER", "Queue job subprocess timed out — browser likely hung", timeout_s=timeout_seconds)
+        return 1
 
 
 def main() -> int:
@@ -80,16 +88,24 @@ def main() -> int:
 
     store = RunStore(config["storage"]["db_path"])
     worker_cfg = config.get("worker", {})
+    browser_cfg = config.get("browser", {})
     sleep_seconds = int(args.sleep_seconds or worker_cfg.get("sleep_seconds", 10))
     callback_batch_size = int(worker_cfg.get("callback_batch_size", 5))
 
-    log_step(logger, "WORKER", "Worker loop started", sleep_seconds=sleep_seconds)
+    # Derive a safe subprocess wall-clock timeout from browser config.
+    # (retries+1) attempts × (generation timeout + per-retry delay) + 5 min overhead.
+    _timeout_ms = int(browser_cfg.get("timeout_ms", 300000))
+    _max_retries = int(browser_cfg.get("max_retries", 2))
+    _retry_delay = int(browser_cfg.get("retry_delay_seconds", 8))
+    job_timeout_seconds = (_max_retries + 1) * (_timeout_ms // 1000 + _retry_delay * _max_retries) + 300
+
+    log_step(logger, "WORKER", "Worker loop started", sleep_seconds=sleep_seconds, job_timeout_s=job_timeout_seconds)
     while True:
         retry_due_callbacks(store, config, max_items=callback_batch_size)
         queued = store.get_next_queued()
         if queued is not None:
             log_step(logger, "WORKER", "Processing queued resume job", queue_id=queued["id"], run_id=queued["run_uid"])
-            exit_code = run_next_queue_item(config_path, args.log_level)
+            exit_code = run_next_queue_item(config_path, args.log_level, timeout_seconds=job_timeout_seconds)
             if exit_code != 0:
                 store.requeue_retryable_failed()
             retry_due_callbacks(store, config, max_items=callback_batch_size)

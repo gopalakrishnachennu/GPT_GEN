@@ -33,6 +33,7 @@ from src.logging_setup import (
     set_run_context,
     step_timer,
 )
+from src.progress import RunProgress
 
 logger = get_logger("runner")
 
@@ -65,7 +66,10 @@ class ChatGPTRunner:
         '#composer-submit-button[data-testid="stop-button"], '
         '#composer-submit-button[aria-label="Stop answering"], '
         'button[data-testid="stop-button"], '
-        'button[aria-label*="Stop"]'
+        'button[aria-label*="Stop"], '
+        'button[aria-label*="stop"], '
+        'button[aria-label="Pause"], '
+        '[data-testid="stop-button"]'
     )
     SEND_SELECTOR = (
         '#composer-submit-button:not([data-testid="stop-button"]):not([aria-label="Stop answering"]), '
@@ -73,11 +77,16 @@ class ChatGPTRunner:
         'button[aria-label*="Send prompt"], '
         'button[aria-label*="Send"]'
     )
-    # Matches ChatGPT UI: button[type=button][aria-label=Copy].rounded-full.size-9
+    # Copy button selectors — broad to handle ChatGPT UI variations and project pages
     COPY_SELECTORS = (
-        'button[type="button"][aria-label="Copy"]',
         'button[aria-label="Copy"]',
+        'button[aria-label="Copy response"]',
+        'button[aria-label="Copy message"]',
+        'button[aria-label="Copy to clipboard"]',
+        'button[type="button"][aria-label="Copy"]',
         'button.rounded-full[aria-label="Copy"]',
+        # Case-insensitive partial — catches any remaining variants
+        'button[aria-label*="opy"]',
     )
     ASSISTANT_TURN_SELECTORS = (
         "xpath=ancestor::article[1]",
@@ -108,17 +117,23 @@ class ChatGPTRunner:
         store: RunStore,
         project_root: Path | None = None,
         logging_config: dict[str, Any] | None = None,
+        progress: RunProgress | None = None,
+        external_context=None,
     ) -> None:
         self.config = config
         self.store = store
         self.project_root = project_root or Path.cwd()
         self.logging_config = logging_config or {}
+        self.progress = progress
         self.profile_path = Path(config.profile_dir).resolve()
         self.profile_path.mkdir(parents=True, exist_ok=True)
         self.screenshot_dir = Path("output/screenshots")
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
         self._active_run_id: int | None = None
         self._interrupted = False
+        # When set, the runner reuses this browser context and switches tabs
+        # instead of launching a new browser window for every run.
+        self._external_context = external_context
 
     def run(self, record: RunRecord) -> RunRecord:
         run_id = self.store.create_run(record)
@@ -146,6 +161,8 @@ class ChatGPTRunner:
             prompt_chars=len(record.prompt_text),
             capture_method=self.config.capture_method,
         )
+        if self.progress:
+            self.progress.start()
 
         try:
             for attempt in range(1, self.config.max_retries + 2):
@@ -182,11 +199,20 @@ class ChatGPTRunner:
                             attempt=attempt,
                             delay_s=delay,
                         )
+                        if self.progress:
+                            self.progress.attempt_failed(
+                                attempt,
+                                self.config.max_retries + 1,
+                                str(exc),
+                                retry_delay=delay,
+                            )
                         time.sleep(delay)
                         continue
 
                     record.status = "failed"
                     record.error_message = str(exc)
+                    if self.progress:
+                        self.progress.run_failed(str(exc))
                     raise
         finally:
             elapsed = round(time.time() - started, 2)
@@ -216,6 +242,12 @@ class ChatGPTRunner:
                 duration_s=elapsed,
                 chat_url=record.chat_url,
             )
+            if self.progress:
+                self.progress.finish(
+                    final_status,
+                    elapsed,
+                    chars=len(record.output_text or ""),
+                )
             detach_run_log_handler()
             set_run_context(None)
             self._active_run_id = None
@@ -226,7 +258,7 @@ class ChatGPTRunner:
         if self._active_run_id is None:
             return
         self._interrupted = True
-        log_warning_step(logger, "RUN", "Run interrupted", message=message)
+        log_warning_step(logger, "RUN", "Run interrupted", reason=message)
         self.store.update_run(
             self._active_run_id,
             status="interrupted",
@@ -234,7 +266,95 @@ class ChatGPTRunner:
             error_message=message,
         )
 
+    def _get_or_open_project_tab(self, context):
+        """Switch to this project's existing tab, or open a new tab.
+
+        Each ChatGPT project gets its own dedicated tab. We look for a tab
+        whose URL contains the project URL fragment so Resume_GEN and
+        ATS_Evaluator each stay in their own tab without interfering.
+        Never closes tabs — the browser stays visible throughout the session.
+        """
+        # Extract a stable URL fragment to identify this project's tab.
+        # e.g. "g-p-6a1554d86cc48..." from the project URL
+        project_url = self.config.project_url
+        project_name = self.config.project_name
+        url_fragment = project_url.rstrip("/").split("/")[-1]  # e.g. project name slug
+
+        # Per-project tab registry stored on the context object so it survives
+        # across multiple ChatGPTRunner instances in the same ATS loop.
+        if not hasattr(context, "_project_tab_registry"):
+            context._project_tab_registry = {}
+        registry: dict = context._project_tab_registry
+
+        # ── Step 1: return the registered tab for this project if still alive ─
+        if project_name in registry:
+            assigned = registry[project_name]
+            try:
+                _ = assigned.url  # raises if page is closed
+                assigned.bring_to_front()
+                log_step(logger, "TAB", "Reused registered project tab",
+                         url=assigned.url, project=project_name)
+                return assigned
+            except Exception:
+                log_warning_step(logger, "TAB", "Registered tab was closed — will reassign",
+                                 project=project_name)
+                del registry[project_name]
+
+        # ── Step 2: adopt an existing unregistered tab for this project ───────
+        registered_pages = set(registry.values())
+        for page in context.pages:
+            if page in registered_pages:
+                continue
+            if url_fragment in page.url or project_url in page.url:
+                registry[project_name] = page
+                page.bring_to_front()
+                log_step(logger, "TAB", "Adopted existing tab by URL",
+                         url=page.url, project=project_name)
+                return page
+
+        # ── Step 3: adopt any unregistered chatgpt.com tab ────────────────────
+        for page in context.pages:
+            if page in registered_pages:
+                continue
+            if "chatgpt.com" in page.url:
+                registry[project_name] = page
+                page.bring_to_front()
+                log_step(logger, "TAB", "Adopted idle ChatGPT tab",
+                         url=page.url, project=project_name)
+                return page
+
+        # ── Step 4: nothing suitable — open exactly one new tab ───────────────
+        page = context.new_page()
+        registry[project_name] = page
+        log_step(logger, "TAB", "Opened new tab for project", project=project_name)
+        return page
+
     def _run_once(self, prompt_text: str, attempt: int) -> dict[str, Any]:
+        trace_dir = self.project_root / "output" / "traces"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        ts = int(time.time())
+
+        # ── Shared-context path (tab switching — no browser restart) ──────────
+        if self._external_context is not None:
+            context = self._external_context
+            page = self._get_or_open_project_tab(context)
+            try:
+                result = self._execute_chat(page, prompt_text)
+                return result
+            except Exception as exc:
+                if self.config.screenshot_on_error:
+                    shot = self.screenshot_dir / f"run_fail_attempt_{attempt}_{ts}.png"
+                    try:
+                        page.screenshot(path=str(shot), full_page=True)
+                        log_warning_step(
+                            logger, "DEBUG", "Failure screenshot saved", path=str(shot), attempt=attempt,
+                        )
+                    except Exception:
+                        pass
+                raise exc
+            # Context is NOT closed — it's shared across all runs.
+
+        # ── Standalone path (own browser per run — existing behaviour) ────────
         browser_cfg = {
             "headed": self.config.headed,
             "slow_mo_ms": self.config.slow_mo_ms,
@@ -244,21 +364,29 @@ class ChatGPTRunner:
 
         with sync_playwright() as playwright:
             context = launch_context(playwright, browser_cfg)
+            context.tracing.start(screenshots=True, snapshots=True)
             page = get_or_create_page(context)
 
             try:
-                return self._execute_chat(page, prompt_text)
+                result = self._execute_chat(page, prompt_text)
+                context.tracing.stop()
+                return result
             except Exception as exc:
+                trace_path = trace_dir / f"trace_attempt_{attempt}_{ts}.zip"
+                try:
+                    context.tracing.stop(path=str(trace_path))
+                    log_warning_step(
+                        logger, "DEBUG", "Failure trace saved", path=str(trace_path), attempt=attempt,
+                    )
+                except Exception as trace_exc:
+                    log_error_step(logger, "DEBUG", "Trace save failed", error=str(trace_exc))
+
                 if self.config.screenshot_on_error:
-                    shot = self.screenshot_dir / f"run_fail_attempt_{attempt}_{int(time.time())}.png"
+                    shot = self.screenshot_dir / f"run_fail_attempt_{attempt}_{ts}.png"
                     try:
                         page.screenshot(path=str(shot), full_page=True)
                         log_warning_step(
-                            logger,
-                            "DEBUG",
-                            "Failure screenshot saved",
-                            path=str(shot),
-                            attempt=attempt,
+                            logger, "DEBUG", "Failure screenshot saved", path=str(shot), attempt=attempt,
                         )
                     except Exception as shot_exc:
                         log_error_step(logger, "DEBUG", "Screenshot failed", error=str(shot_exc))
@@ -267,6 +395,9 @@ class ChatGPTRunner:
                 context.close()
 
     def _execute_chat(self, page: Page, prompt_text: str) -> dict[str, Any]:
+        p = self.progress
+        if p:
+            p.chatgpt_opening()
         with step_timer(logger, "NAV", "Open fresh Resume_GEN project chat"):
             self._ensure_fresh_project_chat(page)
 
@@ -280,8 +411,11 @@ class ChatGPTRunner:
                 timeout_seconds=self.config.login_wait_seconds,
             )
 
+        if p:
+            p.chatgpt_opened()
         log_step(logger, "NAV", "Session check passed", url=page.url)
         self._dismiss_overlays(page)
+        self._probe_page_selectors(page)
         self._check_error_banners(page)
 
         assistant_count_before = page.locator(self.ASSISTANT_SELECTOR).count()
@@ -292,6 +426,8 @@ class ChatGPTRunner:
             )
 
         with step_timer(logger, "PASTE", "Paste combined prompt"):
+            if p:
+                p.pasting()
             composer = self._find_composer(page)
             composer.scroll_into_view_if_needed()
             human_pause(150, 350)
@@ -299,16 +435,36 @@ class ChatGPTRunner:
             human_pause(120, 280)
             paste_text(page, prompt_text, composer=composer)
             verify_paste(composer, prompt_text, min_ratio=self.config.paste_min_ratio, page=page)
+            if p:
+                p.pasted()
 
         self._check_error_banners(page)
 
+        # Count copy buttons BEFORE sending so we can detect the NEW one that
+        # appears only after generation finishes.  The project page UI itself can
+        # contain copy buttons (sidebar, project info) that would otherwise fire
+        # the "done" signal in 0.04 s on an empty page.
+        _copy_sel = ", ".join(self.COPY_SELECTORS)
+        copy_count_before = page.locator(_copy_sel).count()
+        log_debug_step(logger, "NAV", "Copy button baseline", count=copy_count_before)
+
         with step_timer(logger, "SEND", "Submit prompt to ChatGPT"):
+            if p:
+                p.sending()
             self._click_send(page)
+
+        if p:
+            p.generation_started()
 
         with step_timer(logger, "WAIT", "Wait for ChatGPT response"):
             self._wait_for_generation_to_start(page, assistant_count_before)
-            self._wait_for_new_response(page)
-            self._wait_for_copy_button(page)
+            self._wait_for_new_response(page, copy_count_before=copy_count_before)
+            self._wait_for_copy_button(page, copy_count_before=copy_count_before)
+
+        # 5-second reading pause — lets the page fully settle after streaming
+        # ends and gives an authentic human-reading feel before copying.
+        log_step(logger, "WAIT", "Reading pause (5 s) before capture")
+        page.wait_for_timeout(5000)
 
         chat_url = page.url
         chat_title = self._extract_chat_title(page)
@@ -331,6 +487,9 @@ class ChatGPTRunner:
             chars=len(output_text.strip()),
             lines=len(output_text.splitlines()),
         )
+        if p:
+            p.generation_done(chars=len(output_text.strip()))
+            p.captured(capture_method, len(output_text.strip()))
 
         return {
             "text": output_text.strip(),
@@ -395,6 +554,27 @@ class ChatGPTRunner:
                 except Exception:
                     continue
 
+    def _probe_page_selectors(self, page: Page) -> None:
+        """Log presence of key selectors after page load — surfaces UI changes early."""
+        probes = {
+            "composer_aria": f'div[contenteditable="true"][aria-label*="New chat in {self.config.project_name}"]',
+            "composer_id": 'div[contenteditable="true"]#prompt-textarea',
+            "composer_generic": 'div[contenteditable="true"]',
+            "send_button": '#composer-submit-button',
+            "assistant_role": '[data-message-author-role="assistant"]',
+            "copy_button": 'button[aria-label="Copy"]',
+            "stop_button": 'button[data-testid="stop-button"]',
+        }
+        for name, selector in probes.items():
+            try:
+                count = page.locator(selector).count()
+                if count == 0:
+                    log_warning_step(logger, "PROBE", "Selector absent — may need update", name=name, selector=selector)
+                else:
+                    log_debug_step(logger, "PROBE", "Selector OK", name=name, count=count)
+            except Exception as exc:
+                log_warning_step(logger, "PROBE", "Selector probe error", name=name, error=str(exc))
+
     def _check_error_banners(self, page: Page) -> None:
         selectors = [
             '[role="alert"]',
@@ -443,28 +623,43 @@ class ChatGPTRunner:
 
     def _find_composer(self, page: Page):
         selectors = [
-            f'textarea[placeholder*="New chat in {self.config.project_name}"]',
+            # Project-page inline composer (aria-label variant — new ChatGPT UI)
+            f'div[contenteditable="true"][aria-label*="New chat in {self.config.project_name}"]',
             f'div[contenteditable="true"][data-placeholder*="New chat in {self.config.project_name}"]',
+            # Standard chat-page composer selectors
             'div[contenteditable="true"]#prompt-textarea',
             'div[contenteditable="true"][data-testid="prompt-textarea"]',
-            'textarea#prompt-textarea',
             'div[contenteditable="true"][translate="no"]',
             'div[contenteditable="true"]',
+            # Textarea fallbacks — listed last because ChatGPT often has a hidden
+            # fallback <textarea> alongside the real contenteditable div; putting
+            # textarea first caused wait_for_selector to latch onto the hidden one.
+            f'textarea[placeholder*="New chat in {self.config.project_name}"]',
+            'textarea#prompt-textarea',
             "textarea",
         ]
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            for selector in selectors:
-                locator = page.locator(selector).last
-                if locator.count() > 0:
-                    try:
-                        if locator.is_visible() and locator.is_enabled():
-                            log_step(logger, "UI", "Composer found", selector=selector)
-                            return locator
-                    except Exception:
-                        continue
-            human_pause(250, 500)
+        # Wait only on div[contenteditable] variants first — textarea entries are
+        # often hidden fallback elements that make wait_for_selector time out.
+        div_selectors = [s for s in selectors if s.startswith("div[contenteditable")]
+        try:
+            page.wait_for_selector(", ".join(div_selectors), state="visible", timeout=30000)
+        except Exception:
+            # Fall back to the full list (includes textarea) for 5 more seconds.
+            try:
+                page.wait_for_selector(", ".join(selectors), state="visible", timeout=5000)
+            except Exception:
+                raise RuntimeError("Could not find ChatGPT prompt input on project page.")
+
+        for selector in selectors:
+            locator = page.locator(selector).last
+            if locator.count() > 0:
+                try:
+                    if locator.is_visible() and locator.is_enabled():
+                        log_step(logger, "UI", "Composer found", selector=selector)
+                        return locator
+                except Exception:
+                    continue
 
         raise RuntimeError("Could not find ChatGPT prompt input on project page.")
 
@@ -495,37 +690,47 @@ class ChatGPTRunner:
         log_step(logger, "SEND", "Pressed Enter as send fallback")
 
     def _wait_until_send_ready(self, page: Page) -> None:
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if self._visible_stop_button(page):
-                raise RuntimeError("Cannot send while ChatGPT is already generating.")
-            send = page.locator(self.SEND_SELECTOR).last
-            if send.count() > 0:
-                try:
-                    if send.is_visible() and send.is_enabled():
-                        log_step(logger, "UI_STATE", "READY_TO_SEND")
-                        return
-                except Exception:
-                    pass
+        if self._visible_stop_button(page):
+            raise RuntimeError("Cannot send while ChatGPT is already generating.")
+        try:
+            page.wait_for_function(
+                """() => {
+                    const stop = document.querySelector(
+                        '#composer-submit-button[data-testid="stop-button"], button[data-testid="stop-button"]'
+                    );
+                    if (stop && stop.offsetParent !== null) return false;
+                    const send = document.querySelector(
+                        '#composer-submit-button:not([data-testid="stop-button"]), button[data-testid="send-button"]'
+                    );
+                    return !!(send && !send.disabled && send.offsetParent !== null);
+                }""",
+                timeout=30000,
+            )
+        except Exception:
             self._check_error_banners(page)
-            human_pause(250, 500)
-        raise RuntimeError("Send button did not become ready.")
+            raise RuntimeError("Send button did not become ready.")
+        log_step(logger, "UI_STATE", "READY_TO_SEND")
 
     def _wait_for_generation_to_start(self, page: Page, assistant_count_before: int) -> None:
-        deadline = time.time() + 45
-        while time.time() < deadline:
-            if self._visible_stop_button(page):
-                log_step(logger, "UI_STATE", "GENERATION_RUNNING")
-                return
-            if self._reading_documents_visible(page):
-                log_step(logger, "UI_STATE", "READING_DOCUMENTS")
-                return
-            if page.locator(self.ASSISTANT_SELECTOR).count() > assistant_count_before:
-                log_step(logger, "UI_STATE", "ASSISTANT_STARTED")
-                return
+        try:
+            page.wait_for_function(
+                """(countBefore) => {
+                    const stop = document.querySelector(
+                        '#composer-submit-button[data-testid="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop"]'
+                    );
+                    if (stop && stop.offsetParent !== null) return true;
+                    const msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
+                    if (msgs.length > countBefore) return true;
+                    if (/reading documents/i.test(document.body.innerText || '')) return true;
+                    return false;
+                }""",
+                arg=assistant_count_before,
+                timeout=120000,
+            )
+        except Exception:
             self._check_error_banners(page)
-            human_pause(300, 600)
-        raise RuntimeError("Prompt was submitted, but ChatGPT generation did not start.")
+            raise RuntimeError("Prompt was submitted, but ChatGPT generation did not start.")
+        log_step(logger, "UI_STATE", "GENERATION_STARTED")
 
     def _visible_stop_button(self, page: Page) -> bool:
         stop = page.locator(self.STOP_SELECTOR).first
@@ -542,18 +747,33 @@ class ChatGPTRunner:
         except Exception:
             return False
 
-    def _wait_for_new_response(self, page: Page) -> None:
+    def _wait_for_new_response(self, page: Page, copy_count_before: int = 0) -> None:
         timeout_seconds = self.config.timeout_ms / 1000
         deadline = time.time() + timeout_seconds
-        saw_assistant = False
         last_progress_log = 0.0
+        last_auth_check = time.time()
         stop_was_visible = False
-        stop_clear_since: float | None = None
+        copy_combined = ", ".join(self.COPY_SELECTORS)
 
         while time.time() < deadline:
+            if time.time() - last_auth_check >= 30:
+                if is_login_required(page):
+                    raise RuntimeError(
+                        "ChatGPT session expired during generation. Run: python3 run.py --login"
+                    )
+                last_auth_check = time.time()
+
+            # Copy button is the most reliable "done" signal — ChatGPT only renders
+            # it after generation is fully complete.  We compare against the baseline
+            # count taken before the prompt was sent so that pre-existing copy buttons
+            # in the project-page UI (sidebar, project info strip) don't fire this
+            # signal on an empty page (which previously caused 0.04 s false completions).
+            if page.locator(copy_combined).count() > copy_count_before:
+                log_step(logger, "UI_STATE", "GENERATION_DONE (copy button signal)")
+                return
+
             if self._visible_stop_button(page) or self._reading_documents_visible(page):
                 stop_was_visible = True
-                stop_clear_since = None
                 now = time.time()
                 if now - last_progress_log >= 15:
                     log_debug_step(logger, "WAIT", "ChatGPT still generating or reading documents")
@@ -561,63 +781,85 @@ class ChatGPTRunner:
                 human_pause(400, 800)
                 continue
 
-            if stop_was_visible and stop_clear_since is None:
-                stop_clear_since = time.time()
+            if stop_was_visible:
+                # Stop button just cleared — give ChatGPT a moment to render copy button
                 log_step(logger, "UI_STATE", "GENERATION_STOP_BUTTON_CLEARED")
                 human_pause(700, 1200)
+                stop_was_visible = False
                 continue
 
+            # Secondary signal: assistant element text stability (for UIs where the
+            # copy button uses an unexpected aria-label).
             assistant = page.locator(self.ASSISTANT_SELECTOR).last
             if assistant.count() > 0:
-                saw_assistant = True
-                if self._assistant_text_stable(page, assistant):
+                if self._assistant_text_stable(page):
                     text = assistant.inner_text().strip()
                     if len(text) >= self.config.min_output_chars:
                         log_step(
                             logger,
                             "WAIT",
-                            "Response complete",
+                            "Response complete (text stability)",
                             chars=len(text),
-                            min_required=self.config.min_output_chars,
                         )
                         log_step(logger, "UI_STATE", "GENERATION_DONE")
                         return
-                    log_debug_step(
-                        logger,
-                        "WAIT",
-                        "Response stable but too short so far",
-                        chars=len(text),
-                    )
 
             human_pause(int(self.POLL_INTERVAL_SECONDS * 1000), int(self.POLL_INTERVAL_SECONDS * 1000) + 120)
 
-        if not saw_assistant:
-            raise TimeoutError("Timed out waiting for ChatGPT to start responding.")
         raise TimeoutError("Timed out waiting for ChatGPT response to finish.")
 
-    def _assistant_text_stable(self, page: Page, assistant) -> bool:
-        samples: list[str] = []
+    def _assistant_text_stable(self, page: Page) -> bool:
+        """True when the assistant's main content hasn't changed for STABLE_TEXT_SECONDS.
 
-        for _ in range(self.config.stable_checks):
-            text = assistant.inner_text().strip()
-            if not text:
-                return False
-            samples.append(text)
-            page.wait_for_timeout(int(self.STABLE_TEXT_SECONDS * 1000))
+        Scopes to the markdown/prose content div inside the last assistant message
+        so the "Thought for Xs >" counter in Extended thinking mode doesn't reset
+        the stability clock every second.
 
-        return len(set(samples)) == 1
+        Uses a short timeout so the outer loop can quickly fall through to the copy-
+        button signal rather than blocking here for the full run timeout.
+        """
+        stable_ms = int(self.STABLE_TEXT_SECONDS * 1000)
+        # Allow just enough time to observe stability, then give up fast so the
+        # outer polling loop can check the copy-button completion signal instead.
+        check_timeout_ms = min(stable_ms * 6, 12000)
+        selector = self.ASSISTANT_SELECTOR
+        try:
+            page.wait_for_function(
+                f"""(sel, stableMs) => {{
+                    const nodes = document.querySelectorAll(sel);
+                    const el = nodes[nodes.length - 1];
+                    if (!el) return false;
+                    // Prefer the markdown/prose content sub-element so the
+                    // "Thought for Xs >" ticking counter doesn't prevent stability.
+                    const contentEl = el.querySelector(
+                        '.markdown, .prose, [class*="markdown"], [class*="prose"]'
+                    ) || el;
+                    const text = contentEl.innerText.trim();
+                    if (!text) return false;
+                    const now = Date.now();
+                    if (window.__cg_last !== text) {{
+                        window.__cg_last = text;
+                        window.__cg_since = now;
+                    }}
+                    return (now - (window.__cg_since || now)) >= stableMs;
+                }}""",
+                arg=[selector, stable_ms],
+                timeout=check_timeout_ms,
+            )
+            return True
+        except Exception:
+            return False
 
-    def _wait_for_copy_button(self, page: Page) -> None:
-        deadline = time.time() + 60
+    def _wait_for_copy_button(self, page: Page, copy_count_before: int = 0) -> None:
+        combined = ", ".join(self.COPY_SELECTORS)
+        # Wait until a *new* copy button appears (count exceeds baseline taken
+        # before the prompt was sent) rather than any pre-existing UI button.
+        deadline = time.time() + 60.0
         while time.time() < deadline:
-            if self._visible_stop_button(page) or self._reading_documents_visible(page):
-                human_pause(400, 700)
-                continue
-            button = self._copy_button_for_latest_assistant(page)
-            if button is not None:
+            if page.locator(combined).count() > copy_count_before:
                 log_step(logger, "UI_STATE", "COPY_READY")
                 return
-            human_pause(300, 500)
+            human_pause(200, 400)
         raise RuntimeError("Copy button did not appear on latest assistant message.")
 
     def _latest_assistant_turn(self, page: Page):
@@ -631,21 +873,46 @@ class ChatGPTRunner:
                 return assistant, turn.first
         return assistant, assistant
 
-    def _copy_button_for_latest_assistant(self, page: Page):
-        assistant, turn = self._latest_assistant_turn(page)
-        if assistant is None:
-            return None
+    def _pick_best_assistant_message(self, page: Page):
+        """Return the longest assistant message — the resume, not a preamble or follow-up line."""
+        messages = page.locator(self.ASSISTANT_SELECTOR)
+        count = messages.count()
+        if count == 0:
+            raise RuntimeError("No assistant messages found.")
+        if count == 1:
+            return messages.first
+        best_idx, best_len = 0, 0
+        for i in range(count):
+            try:
+                length = len(messages.nth(i).inner_text().strip())
+                if length > best_len:
+                    best_len, best_idx = length, i
+            except Exception:
+                continue
+        log_debug_step(logger, "CAPTURE", "Selected best assistant message", idx=best_idx, chars=best_len, total=count)
+        return messages.nth(best_idx)
 
+    def _get_turn_for(self, assistant):
+        """Find the ancestor conversation-turn container for the given assistant locator."""
+        for turn_selector in self.ASSISTANT_TURN_SELECTORS:
+            turn = assistant.locator(turn_selector)
+            if turn.count() > 0:
+                return turn.first
+        return assistant
+
+    def _copy_button_for(self, page: Page, assistant, turn):
+        """Find the Copy button scoped to a specific assistant message + turn container."""
         try:
             turn.scroll_into_view_if_needed()
             turn.hover()
             human_pause(250, 450)
         except Exception:
-            assistant.hover()
-            human_pause(250, 450)
-
-        search_roots = [turn, assistant]
-        for root in search_roots:
+            try:
+                assistant.hover()
+                human_pause(250, 450)
+            except Exception:
+                pass
+        for root in (turn, assistant):
             for selector in self.COPY_SELECTORS:
                 button = root.locator(selector).first
                 if button.count() == 0:
@@ -658,19 +925,31 @@ class ChatGPTRunner:
                     continue
         return None
 
+    def _copy_button_for_latest_assistant(self, page: Page):
+        """Used during the wait phase — .last is correct here (generation just finished)."""
+        assistant, turn = self._latest_assistant_turn(page)
+        if assistant is None:
+            return None
+        return self._copy_button_for(page, assistant, turn if turn is not None else assistant)
+
     def _extract_latest_assistant_message(self, page: Page, prompt_text: str) -> tuple[str, str]:
-        assistant_messages = page.locator(self.ASSISTANT_SELECTOR)
-        if assistant_messages.count() == 0:
+        if page.locator(self.ASSISTANT_SELECTOR).count() == 0:
             raise RuntimeError("Assistant message node not found.")
 
+        # Pick the longest message — the resume, not any preamble/follow-up ChatGPT appends.
+        best = self._pick_best_assistant_message(page)
+
         if self.config.capture_method == "copy_button":
-            copied = self._extract_via_copy_button(page, assistant_messages.last, prompt_text)
+            copied = self._extract_via_copy_button(page, best, prompt_text)
             if copied:
                 log_step(logger, "CAPTURE", "Copied output from ChatGPT Copy button", chars=len(copied))
                 return copied, "copy_button"
 
         log_warning_step(logger, "CAPTURE", "Copy button capture failed, falling back to DOM scrape")
-        dom_text = self._extract_via_dom(assistant_messages.last)
+        # Give ChatGPT a moment to finish streaming before we read the DOM —
+        # DOM scrape on an in-progress stream yields truncated output.
+        human_pause(1500, 2500)
+        dom_text = self._extract_via_dom(best)
         if dom_text:
             self._verify_captured_output(dom_text, prompt_text)
             log_step(logger, "CAPTURE", "Captured output via DOM fallback", chars=len(dom_text))
@@ -679,8 +958,8 @@ class ChatGPTRunner:
         raise RuntimeError("Could not capture assistant output via Copy button or DOM.")
 
     def _extract_via_copy_button(self, page: Page, assistant, prompt_text: str) -> str:
-        _, turn = self._latest_assistant_turn(page)
-        target = turn if turn is not None else assistant
+        turn = self._get_turn_for(assistant)
+        target = turn
         target.scroll_into_view_if_needed()
         human_pause(250, 500)
         target.hover()
@@ -690,36 +969,93 @@ class ChatGPTRunner:
         human_pause(100, 200)
         log_debug_step(logger, "CAPTURE", "Clipboard cleared with sentinel")
 
-        button = self._copy_button_for_latest_assistant(page)
+        # ── Attempt 1: find copy button within the turn/assistant subtree ────
+        button = self._copy_button_for(page, assistant, turn)
         if button is None:
             target.hover()
             human_pause(200, 350)
-            button = self._copy_button_for_latest_assistant(page)
+            button = self._copy_button_for(page, assistant, turn)
 
-        if button is None:
-            log_warning_step(logger, "CAPTURE", "Copy button not found after hover")
-            return ""
+        copy_combined = ", ".join(self.COPY_SELECTORS)
 
-        try:
-            button.click()
-        except Exception:
-            log_warning_step(logger, "CAPTURE", "Normal copy click failed, forcing click")
-            button.click(force=True)
-
-        human_pause(300, 600)
-
-        copied = read_clipboard(page).strip()
-        if copied == self.CLIPBOARD_SENTINEL:
-            human_pause(200, 400)
+        if button is not None:
+            try:
+                button.click()
+            except Exception:
+                button.click(force=True)
+            human_pause(300, 600)
             copied = read_clipboard(page).strip()
+            if copied == self.CLIPBOARD_SENTINEL:
+                human_pause(200, 400)
+                copied = read_clipboard(page).strip()
+            if copied and copied != self.CLIPBOARD_SENTINEL:
+                log_debug_step(logger, "CAPTURE", "Clipboard read after Copy click", chars=len(copied))
+                self._verify_captured_output(copied, prompt_text)
+                return copied
+            log_warning_step(logger, "CAPTURE", "Clipboard unchanged after subtree Copy click")
 
-        if not copied or copied == self.CLIPBOARD_SENTINEL:
-            log_warning_step(logger, "CAPTURE", "Clipboard unchanged after Copy click")
-            return ""
+        # ── Attempt 2: Page-wide Playwright click ────────────────────────────
+        # On conversation pages (/c/UUID) the copy toolbar is rendered outside
+        # the assistant subtree (different DOM structure vs project pages).
+        # Re-hover the message to reveal the toolbar, then locate the button
+        # page-wide and use a real Playwright click (trusted user gesture).
+        log_warning_step(logger, "CAPTURE", "Trying page-wide Playwright click for copy button")
+        try:
+            target.hover()
+            human_pause(400, 650)
+            page_btn = page.locator(copy_combined).last
+            if page_btn.count() > 0:
+                write_clipboard(page, self.CLIPBOARD_SENTINEL)
+                human_pause(100, 200)
+                page_btn.hover()
+                human_pause(200, 400)
+                page_btn.click()
+                human_pause(500, 900)
+                copied = read_clipboard(page).strip()
+                if copied == self.CLIPBOARD_SENTINEL:
+                    human_pause(300, 500)
+                    copied = read_clipboard(page).strip()
+                if copied and copied != self.CLIPBOARD_SENTINEL:
+                    log_step(logger, "CAPTURE", "Captured via page-wide Playwright click", chars=len(copied))
+                    self._verify_captured_output(copied, prompt_text)
+                    return copied
+                log_warning_step(logger, "CAPTURE", "Page-wide Playwright click: clipboard unchanged")
+            else:
+                log_warning_step(logger, "CAPTURE", "No copy button found page-wide")
+        except Exception as exc:
+            log_warning_step(logger, "CAPTURE", "Page-wide Playwright click failed", error=str(exc))
 
-        log_debug_step(logger, "CAPTURE", "Clipboard read after Copy click", chars=len(copied))
-        self._verify_captured_output(copied, prompt_text)
-        return copied
+        # ── Attempt 3: JS direct-click ───────────────────────────────────────
+        # Synthetic click — Chrome may not honour clipboard.writeText() without
+        # a trusted gesture, so this rarely succeeds.  Kept as last resort.
+        log_warning_step(logger, "CAPTURE", "Trying JS direct-click as last resort")
+        write_clipboard(page, self.CLIPBOARD_SENTINEL)
+        human_pause(100, 200)
+        try:
+            clicked = page.evaluate(
+                """(sel) => {
+                    const btns = Array.from(document.querySelectorAll(sel));
+                    if (btns.length === 0) return false;
+                    btns[btns.length - 1].click();
+                    return true;
+                }""",
+                copy_combined,
+            )
+            if clicked:
+                human_pause(500, 800)
+                copied = read_clipboard(page).strip()
+                if copied == self.CLIPBOARD_SENTINEL:
+                    human_pause(300, 500)
+                    copied = read_clipboard(page).strip()
+                if copied and copied != self.CLIPBOARD_SENTINEL:
+                    log_step(logger, "CAPTURE", "Captured via JS copy-button click", chars=len(copied))
+                    self._verify_captured_output(copied, prompt_text)
+                    return copied
+                log_warning_step(logger, "CAPTURE", "JS click fired but clipboard unchanged")
+        except Exception as exc:
+            log_warning_step(logger, "CAPTURE", "JS copy-button click failed", error=str(exc))
+
+        return ""
 
     def _verify_captured_output(self, captured: str, prompt_text: str) -> None:
         captured = captured.strip()
@@ -747,6 +1083,20 @@ class ChatGPTRunner:
             raise RuntimeError("Captured output is too similar to prompt text.")
 
     def _extract_via_dom(self, assistant) -> str:
+        # Scroll through the full page to force ChatGPT's virtual-scroll
+        # renderer to load all message content into the DOM.
+        try:
+            assistant.evaluate("""el => {
+                el.scrollIntoView({behavior: 'instant', block: 'end'});
+                window.scrollTo(0, document.body.scrollHeight);
+            }""")
+            human_pause(600, 1000)
+            # Second pass — catch any newly rendered lazy content.
+            assistant.evaluate("el => el.scrollIntoView({behavior:'instant',block:'end'})")
+            human_pause(300, 500)
+        except Exception:
+            pass
+
         markdown = assistant.locator(".markdown, .prose, [class*='markdown']").last
         if markdown.count() > 0:
             text = markdown.inner_text().strip()

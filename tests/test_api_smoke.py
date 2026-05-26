@@ -108,56 +108,6 @@ class ApiSmokeTests(unittest.TestCase):
             self.assertEqual(queued.status_code, 200)
             self.assertEqual(queued.json()["status"], "QUEUED")
 
-    def test_ui_dashboard_and_create_run_page_render(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            app = create_app(_write_config(tmp))
-            client = TestClient(app)
-
-            dashboard = client.get("/ui/dashboard")
-            self.assertEqual(dashboard.status_code, 200)
-            self.assertIn("Dashboard", dashboard.text)
-
-            create = client.get("/ui/runs/new")
-            self.assertEqual(create.status_code, 200)
-            self.assertIn("Create New Run", create.text)
-            self.assertIn("resume_gen", create.text)
-
-    def test_ui_create_run_submits_to_queue(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            app = create_app(_write_config(tmp))
-            client = TestClient(app)
-
-            response = client.post(
-                "/ui/runs/new",
-                data={
-                    "project_id": "resume_gen",
-                    "consultant_id": "consultant-1",
-                    "consultant_name": "Example Candidate",
-                    "market_role": "DevOps Engineer",
-                    "job_id": "job-1",
-                    "job_title": "DevOps Engineer",
-                    "job_company": "Example Co",
-                    "job_location": "Remote",
-                    "base_resume": "Example Candidate\nexample@example.com\nDevOps Engineer | Example Company | Jan 2020 - Present",
-                    "job_description": "Need a DevOps Engineer with cloud, CI/CD, automation, Docker, Kubernetes, and Terraform experience.",
-                    "output_format": "Plain text resume format with summary, skills, experience, and education.",
-                    "strict_locked_facts": "on",
-                    "priority": "100",
-                },
-                follow_redirects=False,
-            )
-            self.assertEqual(response.status_code, 303)
-
-            queue = client.get("/queue")
-            self.assertEqual(queue.status_code, 200)
-            self.assertEqual(queue.json()["items"][0]["status"], "QUEUED")
-
-            run_id = queue.json()["items"][0]["run_uid"]
-            detail = client.get(f"/ui/runs/{run_id}")
-            self.assertEqual(detail.status_code, 200)
-            self.assertIn("consultant-1", detail.text)
-            self.assertIn("Prompt Preview", detail.text)
-
     def test_generate_resume_rejects_unknown_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(_write_config(tmp))

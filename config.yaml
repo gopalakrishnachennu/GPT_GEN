@@ -4,6 +4,13 @@ chatgpt:
   project_name: "Resume_GEN"
 
 projects:
+  ats_evaluator:
+    project_name: "ATS_Evaluator"
+    project_url: "https://chatgpt.com/g/g-p-6a1554d86cc481919eeb357007b3aa26-ats-evaluator/project"
+    project_type: "ats_evaluation"
+    enabled: true
+    description: "ATS scoring and gap analysis for generated resumes"
+
   resume_gen:
     project_name: "Resume_GEN"
     project_url: "https://chatgpt.com/g/g-p-6a133e01effc8191944a60903b7d8ac6-resume-gen/project"
@@ -56,7 +63,7 @@ duplicates:
 worker:
   sleep_seconds: 10
   default_priority: 100
-  max_job_attempts: 1
+  max_job_attempts: 3
   callback_batch_size: 5
 
 integrations:
@@ -95,6 +102,11 @@ validation:
   max_buzzword_hits: 0
   max_inflated_claims: 0
   fail_on_high_prompt_injection: true
+
+ats_loop:
+  max_rounds: 3
+  target_score: 90
+  output_dir: "output/ats_results"
 
 logging:
   level: "INFO"

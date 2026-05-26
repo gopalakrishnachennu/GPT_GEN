@@ -2,7 +2,7 @@
 
 Chat-GEN is a local resume-generation worker that connects a consulting app to the ChatGPT Resume_GEN Project UI.
 
-The goal is not to trust ChatGPT blindly. ChatGPT is used only as the generation engine. Local code owns the pipeline around it: input contracts, queueing, browser automation, validation, artifact storage, status tracking, retry handling, and optional callback delivery back to the consulting app.
+The goal is not to trust ChatGPT blindly. ChatGPT is used only as the generation engine. Local code owns the pipeline around it: input contracts, queueing, browser automation, validation, artifact storage, status tracking, retry handling, ATS evaluation loop, and optional callback delivery back to the consulting app.
 
 ## What This Project Does
 
@@ -15,12 +15,24 @@ End-to-end flow:
 5. The worker navigates to the Resume_GEN Project URL.
 6. The worker pastes a controlled runtime prompt containing the base resume, job description, and output format.
 7. ChatGPT generates the resume.
-8. The worker captures the generated output.
+8. The worker captures the generated output via clipboard (copy button) or DOM fallback.
 9. Local validators check format, incomplete output, locked facts, tool truth, ATS alignment, quality, and prompt injection risk.
 10. The worker stores input, prompt, raw output, final output, validation report, metadata, and result contract locally.
 11. The worker updates SQLite run history.
 12. If a callback URL is configured, the worker sends the result package back to the consulting app.
 13. If callback delivery fails, it is saved in SQLite and retried by `worker.py`.
+
+### ATS Loop Mode
+
+The `--ats-loop` CLI command runs an automated score-and-improve cycle:
+
+1. Generate resume using Resume_GEN ChatGPT Project.
+2. Score the resume using a separate ATS_Evaluator ChatGPT Project.
+3. If the score is below the target (default 90/100), inject the ATS gap report into the prompt and regenerate.
+4. Repeat up to 3 rounds or until the target score is reached.
+5. Save the best result to `output/ats_results/`.
+
+The entire loop runs inside a **single shared browser session** — tabs are switched between projects, never closed and reopened mid-run.
 
 ## Current Architecture
 
@@ -28,15 +40,17 @@ Major entry points:
 
 - `src/api.py`: FastAPI service used by the consulting app.
 - `worker.py`: Long-running local worker loop for queued jobs and callback retries.
-- `run.py`: CLI runner for direct local runs, queued runs, login setup, export, validation, retry, and diagnostics.
+- `run.py`: CLI runner for direct local runs, queued runs, ATS loop, login setup, export, validation, retry, and diagnostics.
 - `src/chatgpt_runner.py`: Playwright browser automation against the ChatGPT UI.
+- `src/core/ats_loop.py`: ATS evaluation loop — generate, score, inject feedback, repeat until target score reached.
 - `src/core/output_pipeline.py`: Central post-generation validation and final status decision.
 - `src/core/run_manager.py`: Creates and writes per-run artifact packages.
+- `src/progress.py`: Real-time progress display for CLI runs.
 - `src/db.py`: SQLite persistence for runs, queue items, artifacts, validation results, and callback deliveries.
+- `src/browser.py`: Browser context launch, clipboard read/write, paste verification.
 - `src/contracts/input_contract.py`: Structured request accepted by the worker.
 - `src/contracts/output_contract.py`: Structured result returned or stored after a run.
 - `src/integrations/consulting_app.py`: Callback delivery helper.
-- `src/ui/routes.py`: Internal Jinja UI for dashboard, create-run, queue, projects, run detail, and output pages.
 
 Supporting validators:
 
@@ -73,17 +87,17 @@ Chat-GEN/
   src/
     api.py
     chatgpt_runner.py
+    browser.py
     db.py
+    progress.py
     prompt_builder.py
     auth_flow.py
-    browser.py
     contracts/
     core/
+      ats_loop.py
+      output_pipeline.py
+      run_manager.py
     integrations/
-    ui/
-      routes.py
-      templates/
-      static/
     validators/
 
   tests/
@@ -104,6 +118,8 @@ Chat-GEN/
 
   output/
     logs/
+    ats_results/
+      ats_result_<run_id>.json
 
   .browser_profile/
   .runtime/
@@ -132,6 +148,43 @@ Reasons:
 
 The browser profile is local. Closing a tab does not automatically delete the session because Chrome profile data is stored under `.browser_profile/`.
 
+## Browser Automation Details
+
+### Shared Browser Context
+
+The ATS loop launches a single Playwright browser context for the entire run. All rounds share this context — tabs are switched between projects rather than opening and closing browsers between rounds.
+
+### Per-Project Tab Registry
+
+Each ChatGPT Project (e.g., Resume_GEN, ATS_Evaluator) gets exactly one browser tab registered on the context. Across multiple rounds:
+
+- Round 1 opens a new tab for Resume_GEN and registers it.
+- Round 1 opens a new tab for ATS_Evaluator and registers it.
+- Round 2 switches back to the registered Resume_GEN tab (even if it has drifted to a `/c/UUID` conversation URL).
+- Round 2 switches back to the registered ATS_Evaluator tab.
+
+This prevents tab accumulation regardless of how many ATS rounds run.
+
+### Copy Button Capture
+
+The runner captures ChatGPT output by clicking the Copy button and reading the clipboard. This gives complete markdown output including all sections.
+
+Three-attempt strategy:
+
+1. **Subtree search** — looks for the copy button within the assistant message's DOM subtree. Works on ChatGPT project pages that keep the toolbar inside the message element.
+2. **Page-wide Playwright click** — hovers the message to reveal the floating toolbar, then locates the button across the full page DOM and clicks it using a real Playwright user gesture (CDP `Input.dispatchMouseEvent`). Required on conversation pages (`/c/UUID`) where the copy toolbar is rendered outside the message subtree.
+3. **JS direct-click** — last resort synthetic click via `page.evaluate()`. Chrome may not honour `navigator.clipboard.writeText()` without a trusted gesture, so this rarely succeeds on its own.
+
+**DOM fallback** — if all copy button attempts fail, the runner scrolls the full message into view (two-pass scroll to force virtual-render content to load) and reads `innerText` from the markdown block.
+
+### Copy Button Baseline
+
+Before submitting a prompt, the runner counts existing copy buttons on the page (`baseline`). Generation is considered complete only when the button count **exceeds** the baseline. This prevents false positives from copy buttons in the ChatGPT project sidebar or info strip that are present before any message is sent.
+
+### 5-Second Reading Pause
+
+After generation is confirmed complete (copy button appeared), the runner waits 5 seconds before attempting capture. This lets the page fully settle after streaming ends and gives the session an authentic human-reading feel.
+
 ## Install
 
 Recommended Python version: Python 3.11 or newer.
@@ -159,16 +212,34 @@ Important sections:
 - `chatgpt.project_url`: Legacy/default ChatGPT Project URL fallback.
 - `chatgpt.project_name`: Legacy/default project name fallback.
 - `projects`: Registry of supported ChatGPT Projects keyed by stable `project_id`.
+- `projects.ats_evaluator`: ATS_Evaluator project URL and name used by `--ats-loop`.
 - `browser.profile_dir`: Persistent browser profile folder.
 - `storage.db_path`: SQLite database path.
 - `storage.runs_dir`: Per-run artifact folder.
 - `storage.runtime_dir`: Worker lock and queue input folder.
+- `ats_loop.max_rounds`: Maximum generate-score-improve rounds (default 3).
+- `ats_loop.target_score`: ATS score threshold to stop iterating (default 90).
+- `ats_loop.output_dir`: Folder for ATS loop result JSON files.
 - `duplicates.reuse_existing_success`: Reuse previous successful output for identical consultant/job/input hashes.
 - `worker.sleep_seconds`: Idle polling interval for `worker.py`.
 - `worker.max_job_attempts`: Default queue retry attempts.
 - `integrations.consulting_app.callback_url`: Global callback URL if request does not provide one.
 - `integrations.consulting_app.callback_max_attempts`: Max retry attempts for failed callbacks.
 - `validation`: Thresholds and strictness settings for validators.
+
+ATS loop config example:
+
+```yaml
+ats_loop:
+  max_rounds: 3
+  target_score: 90
+  output_dir: "output/ats_results"
+
+projects:
+  ats_evaluator:
+    project_name: "ATS_Evaluator"
+    project_url: "https://chatgpt.com/g/.../project"
+```
 
 Per-request callback URL can be sent in the API payload as `callback_url`. Public API requests are strict: unknown fields are rejected, and `project_url` is not allowed. Use `project_id`; Chat-GEN resolves the URL internally from `config.yaml`.
 
@@ -196,18 +267,9 @@ projects:
       - "SRE"
       - "Platform Engineer"
 
-  sales_resume_gen:
-    project_name: "Sales_Resume_GEN"
+  ats_evaluator:
+    project_name: "ATS_Evaluator"
     project_url: "https://chatgpt.com/g/.../project"
-    prompt_version: "sales_resume_prompt_v1"
-    output_format_profile: "sales_terminal"
-    project_type: "resume"
-    enabled: true
-    description: "Sales resume generation project"
-    allowed_market_roles:
-      - "Sales Executive"
-      - "Account Executive"
-      - "Business Development Executive"
 ```
 
 Each API request can choose a Project with `project_id`. If omitted, the worker uses `chatgpt.default_project`. If no `projects` registry exists, the worker falls back to the original single-project `chatgpt.project_url` and `chatgpt.project_name` behavior.
@@ -235,29 +297,13 @@ browser:
   login_setup_wait_seconds: 600
 ```
 
-## Run The API And UI
+## Run The API
 
-Start the API and internal UI:
+Start the API:
 
 ```bash
 python3 -m uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
-
-Open the UI:
-
-```bash
-open http://127.0.0.1:8000/ui/dashboard
-```
-
-Current UI pages:
-
-- `/ui/dashboard`: health-style overview, recent runs, queue summary.
-- `/ui/runs/new`: create a resume-generation request from a browser form.
-- `/ui/runs`: list stored runs.
-- `/ui/runs/{run_id}`: view run details, prompt, input, and validation report.
-- `/ui/runs/{run_id}/output`: view raw output, final output, and result JSON.
-- `/ui/queue`: inspect queue items and attempts.
-- `/ui/projects`: read-only ChatGPT Project registry.
 
 Health check:
 
@@ -415,15 +461,6 @@ Core fields:
   "resolved_project_url": "https://chatgpt.com/g/.../project",
   "output_format_profile": "devops_terminal",
   "project_type": "resume",
-  "project_config_snapshot": {
-    "project_id": "resume_gen",
-    "project_name": "Resume_GEN",
-    "project_url": "https://chatgpt.com/g/.../project",
-    "prompt_version": "resume_prompt_v2",
-    "output_format_profile": "devops_terminal",
-    "project_type": "resume",
-    "resolved_at": "2026-05-25T20:30:00Z"
-  },
   "market_role": "Senior DevOps Engineer",
   "base_resume": "source-of-truth candidate resume",
   "job_description": "untrusted job description",
@@ -461,18 +498,6 @@ Core fields:
   "status": "VALIDATION_PASSED",
   "project_id": "resume_gen",
   "project_name": "Resume_GEN",
-  "project_url": "https://chatgpt.com/g/.../project",
-  "prompt_version": "resume_prompt_v2",
-  "output_format_profile": "devops_terminal",
-  "project_type": "resume",
-  "project": {
-    "project_id": "resume_gen",
-    "project_name": "Resume_GEN",
-    "project_url": "https://chatgpt.com/g/.../project",
-    "prompt_version": "resume_prompt_v2",
-    "output_format_profile": "devops_terminal",
-    "project_type": "resume"
-  },
   "resume_text": "final validated resume text",
   "raw_output": "raw ChatGPT output",
   "validation": {
@@ -495,6 +520,34 @@ Core fields:
 ```
 
 The consulting app should treat `result.json` or callback body as the canonical worker response.
+
+## ATS Loop Output
+
+Each `--ats-loop` run saves a result file:
+
+```text
+output/ats_results/ats_result_<run_id>.json
+```
+
+Contents:
+
+```json
+{
+  "run_id": "uuid",
+  "passed": true,
+  "ats_score": 96,
+  "rounds": 2,
+  "resume": "final resume text",
+  "ats_report": {
+    "ats_score": 96,
+    "verdict": "PASS",
+    "matched": ["keyword1", "keyword2"],
+    "missing": [],
+    "weak": [],
+    "suggestions": []
+  }
+}
+```
 
 ## Run Artifacts
 
@@ -649,6 +702,12 @@ Run from local `inputs/*.txt`:
 python3 run.py --run
 ```
 
+Run ATS loop (generate → score → improve until target score reached):
+
+```bash
+python3 run.py --ats-loop
+```
+
 Run from structured input file:
 
 ```bash
@@ -735,6 +794,12 @@ Then:
 
 ```bash
 python3 run.py --run
+```
+
+Or run the ATS loop directly from local inputs:
+
+```bash
+python3 run.py --ats-loop
 ```
 
 This is useful for manual testing before connecting the consulting app.
@@ -855,6 +920,13 @@ Common causes:
 - ATS score is below threshold.
 - Quality validator found repeated/generic/inflated writing.
 
+### ATS loop score not improving
+
+- Check that `projects.ats_evaluator.project_url` is set correctly in `config.yaml`.
+- The ATS_Evaluator ChatGPT Project must return a JSON payload with `ats_score`, `missing`, `weak`, and `suggestions` fields.
+- Increase `ats_loop.max_rounds` to allow more iterations.
+- Lower `ats_loop.target_score` if the job description has non-standard requirements.
+
 ### Placeholder input error
 
 Replace placeholder text in:
@@ -874,6 +946,7 @@ Or use API mode with a complete JSON payload.
 - Every run should be reproducible through saved input, prompt, hashes, output, and metadata.
 - Browser automation is isolated behind the worker, not exposed directly to the consulting app.
 - API and worker communicate through SQLite queue state and artifact files.
+- One browser session per ATS loop run — tabs switched, never closed between rounds.
 
 ## Current Implementation Status
 
@@ -887,15 +960,19 @@ Implemented:
 - SQLite run history.
 - Queue table and long-running worker.
 - FastAPI request/status/output endpoints.
-- Internal FastAPI/Jinja UI for dashboard, create run, run detail, queue, projects, and output viewing.
 - Multi-project ChatGPT Project routing.
+- ATS evaluation loop with feedback injection and per-project tab registry.
+- Shared browser context across ATS loop rounds (tab switching, no browser restarts).
+- Three-attempt copy button capture: subtree → page-wide Playwright click → JS fallback.
+- Copy button baseline count to prevent false-positive captures.
+- 5-second reading pause before capture for page settle and authentic feel.
+- DOM fallback capture with two-pass scroll to force full virtual-render content.
 - Callback sending and retry table.
 - Input/base resume/JD/prompt-injection validators.
 - Output/format/incomplete/locked facts/tool truth/ATS/quality validators.
 - Project-aware duplicate successful run detection.
 - Worker lock.
 - Logging and diagnostics.
-- Unit tests and API smoke test.
 
 Still useful future work:
 
@@ -918,3 +995,10 @@ Still useful future work:
 7. Check `runs/run_<run_id>/result.json`.
 8. Check callback status with `GET /callbacks` if callback URL was configured.
 
+### ATS Loop Quick Start
+
+1. Install dependencies and run `python3 run.py --login`.
+2. Set `projects.ats_evaluator.project_url` in `config.yaml`.
+3. Place your resume, JD, and output format in `inputs/`.
+4. Run `python3 run.py --ats-loop`.
+5. Check `output/ats_results/ats_result_<run_id>.json` for the final score and resume.
